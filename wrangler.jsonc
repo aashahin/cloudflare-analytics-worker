@@ -9,9 +9,11 @@
   "account_id": "53fb41ede04e54b276ce3fd9bfd270b6",
   "workers_dev": false,
   "preview_urls": false,
-  "compatibility_date": "2026-05-29",
+  "compatibility_date": "2026-12-01",
   // No compatibility_flags: the Worker uses only Web-standard APIs (no `node:`
-  // imports, `process` or `Buffer` in src/), so it needs no polyfill set.
+  // imports, `process` or `Buffer` in src/). `nodejs_compat` is default-on since
+  // 2026-08-04 and adds nothing this Worker imports, so the platform default
+  // applies unchanged.
   "limits": { "cpu_ms": 500 },
   "routes": [
     { "pattern": "analytics.worker.manhali.com", "zone_name": "manhali.com", "custom_domain": true }
