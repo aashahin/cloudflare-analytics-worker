@@ -2,14 +2,14 @@
 // Typed Cloudflare env bindings for the analytics worker.
 
 export interface Env {
-  // Analytics Engine dataset (defined in wrangler.toml)
+  // Analytics Engine dataset (defined in wrangler.jsonc)
   ANALYTICS: AnalyticsEngineDataset;
 
   // KV namespace for domain allowlist
   DOMAINS_KV: KVNamespace;
 
   /**
-   * Workers Rate Limit binding (`[[ratelimits]]` in wrangler.toml).
+   * Workers Rate Limit binding (`ratelimits` in wrangler.jsonc).
    * POST /api/collect is limited to 300 events / 60s per CF-Connecting-IP and
    * Cloudflare location, i.e. 150 complete pageview+beacon lifecycles.
    * Authenticated server-to-server ingest skips this limiter.

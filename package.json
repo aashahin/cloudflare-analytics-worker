@@ -8,11 +8,11 @@
   },
   "private": true,
   "scripts": {
-    "build:cf:production": "wrangler deploy --dry-run --config wrangler.toml --env=\"\" --outdir .wrangler-build/production",
-    "build:cf:sandbox": "wrangler deploy --dry-run --config wrangler.toml --env sandbox",
+    "build:cf:production": "wrangler deploy --dry-run --config wrangler.jsonc --env=\"\" --outdir .wrangler-build/production",
+    "build:cf:sandbox": "wrangler deploy --dry-run --config wrangler.jsonc --env sandbox",
     "dev": "wrangler dev",
     "deploy:production": "bun ../../../scripts/release/cloudflare/production-entrypoint.ts --worker manhali-analytics",
-    "deploy:sandbox": "wrangler deploy --config wrangler.toml --env sandbox",
+    "deploy:sandbox": "wrangler deploy --config wrangler.jsonc --env sandbox",
     "tail": "wrangler tail",
     "test": "bun test"
   },

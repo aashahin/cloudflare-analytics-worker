@@ -1,5 +1,5 @@
 # Copy to `.dev.vars` for `wrangler dev` (gitignored). Local development has to
-# opt out of the production defaults in wrangler.toml:
+# opt out of the production defaults in wrangler.jsonc:
 #   ENVIRONMENT=development             skip the KV domain allowlist and let
 #                                       collect keep working when the rate-limit
 #                                       bindings are unavailable locally

@@ -52,25 +52,27 @@ bun run tail
 wrangler kv namespace create DOMAINS_KV
 ```
 
-### 2. Update `wrangler.toml`
+### 2. Update `wrangler.jsonc`
 
 Set the KV namespace ID and your Cloudflare account ID.
 
-```toml
-[[kv_namespaces]]
-binding = "DOMAINS_KV"
-id = "your-kv-namespace-id"
+```jsonc
+"kv_namespaces": [
+  { "binding": "DOMAINS_KV", "id": "your-kv-namespace-id" }
+],
 
-[vars]
-ACCOUNT_ID = "your-account-id"
-ENVIRONMENT = "production"
+"vars": {
+  "ACCOUNT_ID": "your-account-id",
+  "ENVIRONMENT": "production"
+}
 ```
 
 Optional runtime vars:
 
-```toml
-[vars]
-ALLOW_UNREGISTERED_DOMAINS = "true" # optional setup grace period for browser collect
+```jsonc
+"vars": {
+  "ALLOW_UNREGISTERED_DOMAINS": "true" // optional setup grace period for browser collect
+}
 ```
 
 ### 3. Set secrets
@@ -215,7 +217,7 @@ Tenant resolution priority on collect:
 2. `sid` + allowed browser origin for tracker requests
 3. Development fallback to the request origin hostname when `ENVIRONMENT=development`
 
-`wrangler.toml` defaults to `ENVIRONMENT=production` so deployments enforce the KV domain allowlist unless you explicitly override it for local development.
+`wrangler.jsonc` defaults to `ENVIRONMENT=production` so deployments enforce the KV domain allowlist unless you explicitly override it for local development.
 
 > **Trust model for browser collection.** Like every client-side beacon endpoint (GA, Plausible, Fathom), `/api/collect` is unauthenticated and the `Origin`/`Referer` allowlist is only a best-effort filter — a non-browser client can spoof those headers, and the `sid` is public (it ships in `/tracker.js`). Treat browser-submitted analytics as best-effort, not tamper-proof; use the server-to-server `tid` + Bearer path for trusted data. Per Cloudflare location, the Worker enforces 300 events/minute per IP (150 complete pageview+beacon lifecycles) and 1,200 events/minute per site and origin before domain KV resolution. Rate-limit bindings are per-location and eventually consistent, so treat these as an approximate abuse bound rather than exact accounting. Authenticated server-to-server ingest skips both public limits and the UA bot filter (backend clients legitimately send library user agents such as `undici` or `curl`; browser-shaped traffic is still filtered). Never leave `ALLOW_UNREGISTERED_DOMAINS="true"` enabled outside a short onboarding window (it disables origin checks entirely). The flag only applies to tenants with **no** allowlist entry: once a tenant exists in KV an empty domain list is an explicit deny-all, not a grace period.
 

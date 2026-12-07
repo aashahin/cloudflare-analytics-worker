@@ -1,7 +1,7 @@
 /**
  * MCR-R24 / MCR-003 — query SQL must use the configured Analytics Engine
  * dataset. Sandbox ingest writes to `manhali_analytics_sandbox`
- * (`wrangler.toml` `[env.sandbox]`); hardcoded `FROM manhali_analytics`
+ * (`wrangler.jsonc` `env.sandbox`); hardcoded `FROM manhali_analytics`
  * queries a table that is not where sandbox data lives (and may not exist
  * on account a793ff57a25dfe6874a8738f9addd295), which 500s GET /api/pages
  * and /api/realtime after AUTH_TOKEN is valid.
@@ -24,7 +24,7 @@ const PRODUCTION_ACCOUNT_ID = "53fb41ede04e54b276ce3fd9bfd270b6";
 const SANDBOX_ACCOUNT_ID = "a793ff57a25dfe6874a8738f9addd295";
 const PRODUCTION_ROUTE = "analytics.worker.manhali.com";
 
-const wranglerPath = join(import.meta.dir, "../wrangler.toml");
+const wranglerPath = join(import.meta.dir, "../wrangler.jsonc");
 const querySourcePath = join(import.meta.dir, "../src/lib/query.ts");
 
 const originalFetch = globalThis.fetch;
@@ -295,67 +295,55 @@ describe("MCR-R24 / MCR-003 analytics query dataset", () => {
   });
 
   it("wrangler sandbox vars point SQL at the sandbox ingest dataset; production is unchanged", () => {
-    const toml = readFileSync(wranglerPath, "utf8");
-    const sandboxIdx = toml.indexOf("[env.sandbox]");
-    expect(sandboxIdx).toBeGreaterThan(0);
-    const production = toml.slice(0, sandboxIdx);
-    const sandbox = toml.slice(sandboxIdx);
+    const config = readFileSync(wranglerPath, "utf8");
+    const envIdx = config.indexOf('"env": {');
+    expect(envIdx).toBeGreaterThan(0);
+    const production = config.slice(0, envIdx);
+    const sandbox = config.slice(envIdx);
 
-    expect(production).toMatch(
-      /^account_id = "53fb41ede04e54b276ce3fd9bfd270b6"$/m,
-    );
-    expect(production).toMatch(
-      /^ACCOUNT_ID = "53fb41ede04e54b276ce3fd9bfd270b6"$/m,
-    );
-    expect(production).toContain(`pattern = "${PRODUCTION_ROUTE}"`);
-    expect(production).toMatch(
-      /\[\[analytics_engine_datasets\]\][\s\S]*?dataset = "manhali_analytics"/,
-    );
-    expect(production).toMatch(/ANALYTICS_DATASET\s*=\s*"manhali_analytics"/);
-    expect(production).not.toMatch(/^account_id = "a793ff57a25dfe6874a8738f9addd295"$/m);
-    expect(production).not.toMatch(/^ACCOUNT_ID = "a793ff57a25dfe6874a8738f9addd295"$/m);
-    expect(production).not.toMatch(/ANALYTICS_DATASET\s*=\s*"manhali_analytics_sandbox"/);
-    expect(production).not.toMatch(
-      /\[\[analytics_engine_datasets\]\][\s\S]*?dataset = "manhali_analytics_sandbox"/,
-    );
+    expect(production).toContain(`"account_id": "${PRODUCTION_ACCOUNT_ID}"`);
+    expect(production).toContain(`"ACCOUNT_ID": "${PRODUCTION_ACCOUNT_ID}"`);
+    expect(production).toContain(`"pattern": "${PRODUCTION_ROUTE}"`);
+    expect(production).toContain('"binding": "ANALYTICS", "dataset": "manhali_analytics"');
+    expect(production).toContain('"ANALYTICS_DATASET": "manhali_analytics"');
+    expect(production).not.toContain(`"account_id": "${SANDBOX_ACCOUNT_ID}"`);
+    expect(production).not.toContain(`"ACCOUNT_ID": "${SANDBOX_ACCOUNT_ID}"`);
+    expect(production).not.toContain('"ANALYTICS_DATASET": "manhali_analytics_sandbox"');
+    expect(production).not.toContain('"dataset": "manhali_analytics_sandbox"');
 
-    expect(sandbox).toContain(`account_id = "${SANDBOX_ACCOUNT_ID}"`);
-    expect(sandbox).toMatch(
-      /\[\[env\.sandbox\.analytics_engine_datasets\]\][\s\S]*?dataset = "manhali_analytics_sandbox"/,
-    );
-    expect(sandbox).toMatch(
-      /ANALYTICS_DATASET\s*=\s*"manhali_analytics_sandbox"/,
-    );
+    expect(sandbox).toContain(`"account_id": "${SANDBOX_ACCOUNT_ID}"`);
+    expect(sandbox).toContain('"binding": "ANALYTICS", "dataset": "manhali_analytics_sandbox"');
+    expect(sandbox).toContain('"ANALYTICS_DATASET": "manhali_analytics_sandbox"');
 
-    expect(production).toMatch(/head_sampling_rate\s*=\s*0\.05/);
-    expect(production).toMatch(/\[observability\.logs\][\s\S]*?head_sampling_rate\s*=\s*0\.05/);
-    expect(production).toMatch(/invocation_logs\s*=\s*false/);
-    expect(production).toMatch(/name\s*=\s*"COLLECT_RATE_LIMIT"/);
-    expect(production).toMatch(/namespace_id\s*=\s*"1101"/);
-    expect(production).toMatch(/simple\s*=\s*\{\s*limit\s*=\s*300,\s*period\s*=\s*60\s*\}/);
-    expect(production).toMatch(/name\s*=\s*"SITE_COLLECT_RATE_LIMIT"/);
-    expect(production).toMatch(/namespace_id\s*=\s*"1102"/);
-    expect(production).toMatch(/name\s*=\s*"QUERY_RATE_LIMIT"/);
-    expect(production).toMatch(/namespace_id\s*=\s*"1103"/);
-    expect(production).toMatch(/name\s*=\s*"QUERY_RATE_LIMIT_ADMIN"/);
-    expect(production).toMatch(/namespace_id\s*=\s*"1104"/);
+    expect(production).toContain('"head_sampling_rate": 0.05');
+    expect(production).toMatch(/"logs": \{[^}]*"head_sampling_rate": 0\.05/);
+    expect(production).toContain('"invocation_logs": false');
+    expect(production).toContain('"name": "COLLECT_RATE_LIMIT"');
+    expect(production).toContain('"namespace_id": "1101"');
+    expect(production).toContain('"simple": { "limit": 300, "period": 60 }');
+    expect(production).toContain('"name": "SITE_COLLECT_RATE_LIMIT"');
+    expect(production).toContain('"namespace_id": "1102"');
+    expect(production).toContain('"name": "QUERY_RATE_LIMIT"');
+    expect(production).toContain('"namespace_id": "1103"');
+    expect(production).toContain('"name": "QUERY_RATE_LIMIT_ADMIN"');
+    expect(production).toContain('"namespace_id": "1104"');
     // A legacy Cron Trigger is only removed when the config sets crons = [];
     // omitting the key leaves any attached trigger in place.
-    expect(production).toMatch(/\[triggers\][\s\S]*?crons\s*=\s*\[\]/);
-    expect(sandbox).toMatch(/head_sampling_rate\s*=\s*0\.1/);
-    expect(sandbox).toMatch(/\[env\.sandbox\.observability\.logs\][\s\S]*?head_sampling_rate\s*=\s*0\.1/);
-    expect(sandbox).toMatch(/invocation_logs\s*=\s*false/);
-    expect(sandbox).toMatch(/name\s*=\s*"COLLECT_RATE_LIMIT"/);
-    expect(sandbox).toMatch(/namespace_id\s*=\s*"2101"/);
-    expect(sandbox).toMatch(/name\s*=\s*"SITE_COLLECT_RATE_LIMIT"/);
-    expect(sandbox).toMatch(/namespace_id\s*=\s*"2102"/);
-    expect(sandbox).toMatch(/name\s*=\s*"QUERY_RATE_LIMIT"/);
-    expect(sandbox).toMatch(/namespace_id\s*=\s*"2103"/);
-    expect(sandbox).toMatch(/name\s*=\s*"QUERY_RATE_LIMIT_ADMIN"/);
-    expect(sandbox).toMatch(/namespace_id\s*=\s*"2104"/);
-    expect(production).toMatch(/\[limits\][\s\S]*?cpu_ms\s*=\s*500/);
-    expect(sandbox).toMatch(/\[env\.sandbox\.limits\]/);
-    expect(sandbox).not.toMatch(/cpu_ms\s*=/);
+    expect(production).toContain('"crons": []');
+    expect(sandbox).toContain('"head_sampling_rate": 0.1');
+    expect(sandbox).toMatch(/"logs": \{[^}]*"head_sampling_rate": 0\.1/);
+    expect(sandbox).toContain('"invocation_logs": false');
+    expect(sandbox).toContain('"name": "COLLECT_RATE_LIMIT"');
+    expect(sandbox).toContain('"namespace_id": "2101"');
+    expect(sandbox).toContain('"name": "SITE_COLLECT_RATE_LIMIT"');
+    expect(sandbox).toContain('"namespace_id": "2102"');
+    expect(sandbox).toContain('"name": "QUERY_RATE_LIMIT"');
+    expect(sandbox).toContain('"namespace_id": "2103"');
+    expect(sandbox).toContain('"name": "QUERY_RATE_LIMIT_ADMIN"');
+    expect(sandbox).toContain('"namespace_id": "2104"');
+    expect(production).toContain('"limits": { "cpu_ms": 500 }');
+    expect(sandbox).toContain('"limits": {}');
+    expect(sandbox).not.toContain('"cpu_ms"');
   });
 
   it("query.ts does not hardcode FROM manhali_analytics in SQL strings", () => {

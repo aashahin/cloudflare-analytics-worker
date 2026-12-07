@@ -21,7 +21,7 @@ version with the installed Wrangler's `versions upload --secrets-file` option.
 Verify the version, retained dataset/KV bindings and unchanged active deployment.
 Follow the reviewed release procedure to activate after rehearsal; uploading
 alone does not establish staging or production correctness. The legacy daily
-Cron is now explicitly disabled in `wrangler.toml` (`[triggers] crons = []`) —
+Cron is now explicitly disabled in `wrangler.jsonc` (`"triggers": { "crons": [] }`) —
 Cloudflare only removes an attached trigger when the config sets that key, since
 omitting it leaves the trigger in place — so confirm after the next deploy that
 no crons remain attached to either environment.
