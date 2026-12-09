@@ -3,7 +3,7 @@
  * dataset. Sandbox ingest writes to `manhali_analytics_sandbox`
  * (`wrangler.jsonc` `env.sandbox`); hardcoded `FROM manhali_analytics`
  * queries a table that is not where sandbox data lives (and may not exist
- * on account a793ff57a25dfe6874a8738f9addd295), which 500s GET /api/pages
+ * on account 53fb41ede04e54b276ce3fd9bfd270b6), which 500s GET /api/pages
  * and /api/realtime after AUTH_TOKEN is valid.
  */
 import { afterEach, describe, expect, it } from "bun:test";
@@ -21,7 +21,7 @@ import {
 const PRODUCTION_DATASET = "manhali_analytics";
 const SANDBOX_DATASET = "manhali_analytics_sandbox";
 const PRODUCTION_ACCOUNT_ID = "53fb41ede04e54b276ce3fd9bfd270b6";
-const SANDBOX_ACCOUNT_ID = "a793ff57a25dfe6874a8738f9addd295";
+const SANDBOX_ACCOUNT_ID = "53fb41ede04e54b276ce3fd9bfd270b6";
 const PRODUCTION_ROUTE = "analytics.worker.manhali.com";
 
 const wranglerPath = join(import.meta.dir, "../wrangler.jsonc");

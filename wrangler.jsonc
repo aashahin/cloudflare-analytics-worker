@@ -68,11 +68,11 @@
   // ─── Dev settings ────────────────────────────────────────────────────────────
   "dev": { "port": 8790 },
   "env": {
-    // ─── Sandbox account (a793ff57a25dfe6874a8738f9addd295) ────────────────────
+    // ─── Sandbox account (53fb41ede04e54b276ce3fd9bfd270b6) ────────────────────
     // Deploy: wrangler deploy --env sandbox  (OAuth multi-account; no prod CF token)
     "sandbox": {
       "name": "manhali-analytics-sandbox",
-      "account_id": "a793ff57a25dfe6874a8738f9addd295",
+      "account_id": "53fb41ede04e54b276ce3fd9bfd270b6",
       "workers_dev": true,
       "preview_urls": true,
       // The sandbox's own host. The tenant Worker's `*.manhali.dev/*` wildcard is a Route, and Routes run before
@@ -89,11 +89,11 @@
         { "binding": "ANALYTICS", "dataset": "manhali_analytics_sandbox" }
       ],
       "kv_namespaces": [
-        { "binding": "DOMAINS_KV", "id": "4297ecdc81f6418ca37d2a05a94f5bf1" }
+        { "binding": "DOMAINS_KV", "id": "b42f911b69c748aa84dc0408afda515a" }
       ],
       "vars": {
         "ENVIRONMENT": "staging",
-        "ACCOUNT_ID": "a793ff57a25dfe6874a8738f9addd295",
+        "ACCOUNT_ID": "53fb41ede04e54b276ce3fd9bfd270b6",
         "ALLOW_UNREGISTERED_DOMAINS": "true",
         "ANALYTICS_DATASET": "manhali_analytics_sandbox"
       },
