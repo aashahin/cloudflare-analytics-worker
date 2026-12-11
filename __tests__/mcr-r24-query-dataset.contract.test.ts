@@ -23,6 +23,7 @@ const SANDBOX_DATASET = "manhali_analytics_sandbox";
 const PRODUCTION_ACCOUNT_ID = "53fb41ede04e54b276ce3fd9bfd270b6";
 const SANDBOX_ACCOUNT_ID = "53fb41ede04e54b276ce3fd9bfd270b6";
 const PRODUCTION_ROUTE = "analytics.worker.manhali.com";
+const FIRST_PARTY_COLLECT_PATTERN = "*/__manhali/analytics/collect";
 
 const wranglerPath = join(import.meta.dir, "../wrangler.jsonc");
 const querySourcePath = join(import.meta.dir, "../src/lib/query.ts");
@@ -304,6 +305,14 @@ describe("MCR-R24 / MCR-003 analytics query dataset", () => {
     expect(production).toContain(`"account_id": "${PRODUCTION_ACCOUNT_ID}"`);
     expect(production).toContain(`"ACCOUNT_ID": "${PRODUCTION_ACCOUNT_ID}"`);
     expect(production).toContain(`"pattern": "${PRODUCTION_ROUTE}"`);
+    // The storefront's collect POST reaches this Worker straight from the visitor's edge: these path routes are more
+    // specific than the zones' `*/*` routes, so the beacon skips the edge layer, the gateway and the tenant proxy.
+    expect(production).toContain(
+      `{ "pattern": "${FIRST_PARTY_COLLECT_PATTERN}", "zone_name": "manhali.site" }`,
+    );
+    expect(production).toContain(
+      `{ "pattern": "${FIRST_PARTY_COLLECT_PATTERN}", "zone_name": "manhali.com" }`,
+    );
     expect(production).toContain('"binding": "ANALYTICS", "dataset": "manhali_analytics"');
     expect(production).toContain('"ANALYTICS_DATASET": "manhali_analytics"');
     expect(production).not.toContain(`"account_id": "${SANDBOX_ACCOUNT_ID}"`);
@@ -312,6 +321,9 @@ describe("MCR-R24 / MCR-003 analytics query dataset", () => {
     expect(production).not.toContain('"dataset": "manhali_analytics_sandbox"');
 
     expect(sandbox).toContain(`"account_id": "${SANDBOX_ACCOUNT_ID}"`);
+    expect(sandbox).toContain(
+      `{ "pattern": "${FIRST_PARTY_COLLECT_PATTERN}", "zone_name": "manhali.dev" }`,
+    );
     expect(sandbox).toContain('"binding": "ANALYTICS", "dataset": "manhali_analytics_sandbox"');
     expect(sandbox).toContain('"ANALYTICS_DATASET": "manhali_analytics_sandbox"');
 

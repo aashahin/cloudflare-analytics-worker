@@ -51,6 +51,12 @@ import { getTrackerHeaders, getTrackerScript } from "@/tracker/script.ts";
 
 const MAX_COLLECT_BODY_BYTES = 65_536;
 const MAX_COLLECT_EVENTS = 2;
+/**
+ * The storefront tracker's same-origin collect path. Its own zone routes
+ * (`wrangler.jsonc`) send it straight here, so it never passes the edge layer,
+ * the gateway or the tenant proxy.
+ */
+const FIRST_PARTY_COLLECT_PATH = "/__manhali/analytics/collect";
 const QUERY_PATHS = new Set([
   "/api/overview",
   "/api/pages",
@@ -118,6 +124,33 @@ export default {
         return methodNotAllowed(publicCorsHeaders(), "POST");
       }
       return handleCollect(request, env);
+    }
+
+    // First-party collect — the storefront tracker's same-origin POST, sent
+    // straight here by this Worker's own zone route (`wrangler.jsonc`) instead
+    // of through the edge layer, the gateway and the tenant proxy. Tenant
+    // resolution is unchanged: `body.sid` + `Origin`/`Referer` + `DOMAINS_KV`,
+    // never the Host (`src/lib/tenant.ts`). Browsers always send `Origin` on a
+    // same-origin POST; a client that sends neither `Origin` nor `Referer` gets
+    // the 400 the proxy's synthesized Origin used to hide. That is accepted:
+    // the tracker is the only client of this path and it is same-origin by
+    // construction, and synthesizing an Origin here would accept any spoofed
+    // `sid`. The visitor geo is this request's own `cf` (the edge sets it for
+    // every visitor), never the relayed `x-manhali-visitor-*` headers — those
+    // are trusted only on the service-binding entrypoint.
+    //
+    // `/__manhali/analytics/tracker.js` is not served here: it is a static file
+    // of the tenant Worker's build (a file route answers it).
+    if (pathname === FIRST_PARTY_COLLECT_PATH) {
+      if (method !== "POST") {
+        return methodNotAllowed(publicCorsHeaders(), "POST");
+      }
+      // The tenant proxy forwards only its `FORWARDED_HEADERS` allowlist (no
+      // Authorization), so server-to-server ingest (skip-limits, trusted `tid`)
+      // is unreachable from a storefront origin. This route is public on those
+      // hosts and keeps that posture: an Authorization header is ignored, never
+      // honoured, and the public IP/site limits are still charged.
+      return handleCollect(request, env, {}, { allowIngestAuth: false });
     }
 
     // ── Authenticated API Routes ───────────────────────────────────────────
@@ -330,9 +363,15 @@ async function handleCollect(
   request: Request,
   env: Env,
   forwardedGeo: VisitorGeo = {},
+  options: { allowIngestAuth?: boolean } = {},
 ): Promise<Response> {
   // Authenticated server-to-server ingest skips the public collect limiter.
-  const ingestAuthenticated = await verifyIngestAuth(request, env);
+  // The public first-party route passes `allowIngestAuth: false`, so the header
+  // is ignored there and every request is charged like a browser beacon.
+  const ingestAuthenticated =
+    options.allowIngestAuth === false
+      ? false
+      : await verifyIngestAuth(request, env);
   let consumedIpQuotaUnits = 0;
   if (!ingestAuthenticated) {
     // Charge malformed/oversized unauthenticated requests before reading their

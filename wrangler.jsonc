@@ -16,7 +16,12 @@
   // applies unchanged.
   "limits": { "cpu_ms": 500 },
   "routes": [
-    { "pattern": "analytics.worker.manhali.com", "zone_name": "manhali.com", "custom_domain": true }
+    { "pattern": "analytics.worker.manhali.com", "zone_name": "manhali.com", "custom_domain": true },
+    // The storefront tracker's collect POST, straight to this Worker from the visitor's data centre: a path route is
+    // more specific than the zones' `*/*` routes (the edge layer), so collect skips the edge layer, the gateway and the
+    // tenant proxy. The tenant Worker's own intercept stays as the fallback for any host outside these two zones.
+    { "pattern": "*/__manhali/analytics/collect", "zone_name": "manhali.site" },
+    { "pattern": "*/__manhali/analytics/collect", "zone_name": "manhali.com" }
   ],
   // ─── Triggers ───────────────────────────────────────────────────────────────
   // Explicitly disabled. Cloudflare only *removes* a Cron Trigger when the config
@@ -80,7 +85,10 @@
       // as a backup host.
       "routes": [
         { "pattern": "analytics.manhali.dev", "custom_domain": true },
-        { "pattern": "analytics.manhali.dev/*", "zone_name": "manhali.dev" }
+        { "pattern": "analytics.manhali.dev/*", "zone_name": "manhali.dev" },
+        // The same storefront collect path route as production: a more specific path route than the zone's catch-all,
+        // so the beacon never enters the edge layer, the gateway or the tenant proxy on the sandbox either.
+        { "pattern": "*/__manhali/analytics/collect", "zone_name": "manhali.dev" }
       ],
       // The sandbox account is on Workers Paid. Keep this empty so the sandbox drops
       // the inheritable production CPU limit above and the platform default applies.

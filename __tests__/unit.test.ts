@@ -871,6 +871,135 @@ describe("collect endpoint", () => {
     expect(dataPoints[0]?.blobs?.[4]).toBe("");
   });
 
+  it("serves the storefront's direct collect route with one 204 for a batched navigation", async () => {
+    const dataPoints: AnalyticsEngineDataPoint[] = [];
+    const ipLimiter = createFakeRateLimiter();
+    const siteLimiter = createFakeRateLimiter();
+    const env = createMockEnv(dataPoints, {
+      domains: ["academy.example.com"],
+      rateLimit: ipLimiter,
+      siteRateLimit: siteLimiter,
+    });
+
+    const response = await worker.fetch(
+      new Request("https://academy.example.com/__manhali/analytics/collect", {
+        method: "POST",
+        headers: {
+          "Content-Type": "text/plain;charset=UTF-8",
+          Origin: "https://academy.example.com",
+          "User-Agent": browserUa,
+          "CF-Connecting-IP": "203.0.113.80",
+        },
+        body: JSON.stringify({
+          events: [
+            { t: "beacon", p: "/courses", d: 12, sid: "tenant_direct" },
+            { t: "pageview", p: "/products", sid: "tenant_direct" },
+          ],
+        }),
+      }),
+      env,
+    );
+
+    expect(response.status).toBe(204);
+    expect(response.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    expect(dataPoints).toHaveLength(2);
+    expect(dataPoints.map((point) => point.blobs?.[1])).toEqual([
+      "/courses",
+      "/products",
+    ]);
+    expect(dataPoints.map((point) => point.blobs?.[10])).toEqual([
+      "beacon",
+      "pageview",
+    ]);
+    // One unit for the request, one for the batch's second event.
+    expect(ipLimiter.keys).toEqual(["203.0.113.80", "203.0.113.80"]);
+  });
+
+  it("ignores Authorization on the direct collect route and charges the public limits", async () => {
+    const dataPoints: AnalyticsEngineDataPoint[] = [];
+    const ipLimiter = createFakeRateLimiter();
+    const siteLimiter = createFakeRateLimiter();
+    const env = createMockEnv(dataPoints, {
+      domains: ["academy.example.com"],
+      rateLimit: ipLimiter,
+      siteRateLimit: siteLimiter,
+    });
+
+    const response = await worker.fetch(
+      new Request("https://academy.example.com/__manhali/analytics/collect", {
+        method: "POST",
+        headers: {
+          "Content-Type": "text/plain;charset=UTF-8",
+          Origin: "https://academy.example.com",
+          Authorization: `Bearer ${env.INGEST_TOKEN}`,
+          "User-Agent": browserUa,
+          "CF-Connecting-IP": "203.0.113.81",
+        },
+        body: JSON.stringify({
+          t: "pageview",
+          p: "/",
+          sid: "tenant_direct",
+          tid: "tenant_other",
+        }),
+      }),
+      env,
+    );
+
+    expect(response.status).toBe(204);
+    // The tenant proxy forwards no Authorization header, so the direct route
+    // keeps that posture: the public IP and site limits are charged and a
+    // server-to-server `tid` cannot select a tenant.
+    expect(ipLimiter.keys).toEqual(["203.0.113.81"]);
+    expect(siteLimiter.keys).toEqual([
+      "site:tenant_direct",
+      "origin:academy.example.com",
+    ]);
+    expect(dataPoints[0]?.indexes?.[0]).toBe("tenant_direct");
+  });
+
+  it("answers only POST on the direct collect route", async () => {
+    const env = createMockEnv([]);
+    for (const method of ["GET", "HEAD"] as const) {
+      const response = await worker.fetch(
+        new Request("https://academy.example.com/__manhali/analytics/collect", {
+          method,
+        }),
+        env,
+      );
+      expect(response.status, method).toBe(405);
+      expect(response.headers.get("Allow")).toBe("POST");
+    }
+  });
+
+  it("ignores relayed visitor geo headers on the direct collect route: the edge's own cf is the source", async () => {
+    const dataPoints: AnalyticsEngineDataPoint[] = [];
+    const env = createMockEnv(dataPoints, { domains: ["academy.example.com"] });
+    const request = new Request(
+      "https://academy.example.com/__manhali/analytics/collect",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "text/plain;charset=UTF-8",
+          Origin: "https://academy.example.com",
+          "User-Agent": browserUa,
+          "CF-Connecting-IP": "203.0.113.82",
+          "x-manhali-visitor-country": "EG",
+          "x-manhali-visitor-city": encodeURIComponent("الإسكندرية"),
+        },
+        body: JSON.stringify({ t: "pageview", p: "/", sid: "tenant_direct" }),
+      },
+    );
+    Object.defineProperty(request, "cf", {
+      value: { country: "SA", city: "Riyadh" },
+    });
+
+    const response = await worker.fetch(request, env);
+
+    expect(response.status).toBe(204);
+    expect(dataPoints[0]?.blobs?.[3]).toBe("SA");
+    expect(dataPoints[0]?.blobs?.[4]).toBe("Riyadh");
+  });
+
   it("serves only POST /api/collect on the service-binding entrypoint", async () => {
     const env = createMockEnv([]);
     const entrypoint = ingestEntrypoint(env);
