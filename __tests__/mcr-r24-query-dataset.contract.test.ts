@@ -315,8 +315,13 @@ describe("MCR-R24 / MCR-003 analytics query dataset", () => {
     );
     expect(production).toContain('"binding": "ANALYTICS", "dataset": "manhali_analytics"');
     expect(production).toContain('"ANALYTICS_DATASET": "manhali_analytics"');
-    expect(production).not.toContain(`"account_id": "${SANDBOX_ACCOUNT_ID}"`);
-    expect(production).not.toContain(`"ACCOUNT_ID": "${SANDBOX_ACCOUNT_ID}"`);
+    // e0c940b moved the sandbox onto the production account, so the account id no longer separates the two slices —
+    // the dataset (asserted above and below) and the Worker name do. Keep the account-separation guard for the day
+    // the sandbox returns to its own account.
+    if (SANDBOX_ACCOUNT_ID !== PRODUCTION_ACCOUNT_ID) {
+      expect(production).not.toContain(`"account_id": "${SANDBOX_ACCOUNT_ID}"`);
+      expect(production).not.toContain(`"ACCOUNT_ID": "${SANDBOX_ACCOUNT_ID}"`);
+    }
     expect(production).not.toContain('"ANALYTICS_DATASET": "manhali_analytics_sandbox"');
     expect(production).not.toContain('"dataset": "manhali_analytics_sandbox"');
 
