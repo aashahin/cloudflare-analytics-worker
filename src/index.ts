@@ -145,12 +145,30 @@ export default {
       if (method !== "POST") {
         return methodNotAllowed(publicCorsHeaders(), "POST");
       }
-      // The tenant proxy forwards only its `FORWARDED_HEADERS` allowlist (no
-      // Authorization), so server-to-server ingest (skip-limits, trusted `tid`)
-      // is unreachable from a storefront origin. This route is public on those
-      // hosts and keeps that posture: an Authorization header is ignored, never
-      // honoured, and the public IP/site limits are still charged.
-      return handleCollect(request, env, {}, { allowIngestAuth: false });
+      // The tenant proxy forwarded only its `FORWARDED_HEADERS` allowlist (never Cookie or
+      // Authorization), so a beacon never carried a session to this Worker. The direct route
+      // keeps that posture structurally: the storefront's session cookies and any credential
+      // header are dropped before `handleCollect`, and `allowIngestAuth: false` means
+      // server-to-server ingest (skip-limits, trusted `tid`) is unreachable from a storefront
+      // origin however the flags are set later.
+      const sanitizedHeaders = new Headers(request.headers);
+      sanitizedHeaders.delete("Cookie");
+      sanitizedHeaders.delete("Authorization");
+      const collectRequest = new Request(request.url, {
+        method: "POST",
+        headers: sanitizedHeaders,
+        body: request.body,
+        // The beacon body is small and must be re-readable by handleCollect's readLimitedText.
+        duplex: "half",
+      } as RequestInit);
+      // The visitor geo is the edge's own `cf` on this route; a rebuilt Request does not carry
+      // it, so it moves over explicitly (the relayed x-manhali-visitor-* headers stay ignored).
+      Object.defineProperty(collectRequest, "cf", {
+        value: request.cf,
+        enumerable: false,
+        configurable: true,
+      });
+      return handleCollect(collectRequest, env, {}, { allowIngestAuth: false });
     }
 
     // ── Authenticated API Routes ───────────────────────────────────────────
