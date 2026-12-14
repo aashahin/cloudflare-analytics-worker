@@ -170,20 +170,32 @@ async function readDomainBody(
 // retry storm, backend sync + manual edit). A cross-location race remains; the
 // architectural note in ANALYTICS_ARCHITECTURE.md documents the escalation
 // path (Durable Object) if stronger guarantees are ever needed.
-const domainWriteChains = new Map<string, Promise<unknown>>();
+//
+// The lock is a token each writer polls for in its own request, never a chain
+// of promises: a promise's continuations run in the request that created it and
+// are dropped once that request ends, so a writer chained onto a canceled
+// request's write would hang. A lock left by such a request is taken over once
+// it is older than any KV read + write can take.
+const DOMAIN_LOCK_STALE_MS = 10_000;
+const DOMAIN_LOCK_POLL_MS = 20;
+const domainWriteLocks = new Map<string, { token: string; takenAt: number }>();
 
 async function withDomainWriteLock<T>(
   tenantId: string,
   write: () => Promise<T>,
 ): Promise<T> {
-  const previous = domainWriteChains.get(tenantId) ?? Promise.resolve();
-  const current = previous.catch(() => {}).then(write);
-  domainWriteChains.set(tenantId, current);
+  for (;;) {
+    const held = domainWriteLocks.get(tenantId);
+    if (held === undefined || performance.now() - held.takenAt >= DOMAIN_LOCK_STALE_MS) break;
+    await new Promise<void>((resolve) => setTimeout(resolve, DOMAIN_LOCK_POLL_MS));
+  }
+  const token = crypto.randomUUID();
+  domainWriteLocks.set(tenantId, { token, takenAt: performance.now() });
   try {
-    return await current;
+    return await write();
   } finally {
-    if (domainWriteChains.get(tenantId) === current) {
-      domainWriteChains.delete(tenantId);
+    if (domainWriteLocks.get(tenantId)?.token === token) {
+      domainWriteLocks.delete(tenantId);
     }
   }
 }

@@ -19,7 +19,7 @@ import {
 } from "../src/lib/auth.ts";
 import { isBot } from "../src/lib/bot-filter.ts";
 import { generateVisitorHash } from "../src/lib/fingerprint.ts";
-import { clearAnalyticsQueryCache, escapeSql } from "../src/lib/query.ts";
+import { clearAnalyticsQueryCache, escapeSql, getOverview } from "../src/lib/query.ts";
 import {
   clearDomainCacheForTests,
   getDomainCacheSizesForTests,
@@ -534,6 +534,108 @@ describe("authenticated query cost guard", () => {
       expect(sql[0]).toContain("INTERVAL '30' DAY");
       expect(queryLimiter.keys).toHaveLength(4);
       expect(new Set(queryLimiter.keys).size).toBe(2);
+    } finally {
+      globalThis.fetch = originalFetch;
+      clearAnalyticsQueryCache();
+    }
+  });
+});
+
+describe("query single-flight", () => {
+  const rows = () =>
+    new Response(JSON.stringify({ data: [{ total_views: 7 }] }), {
+      headers: { "content-type": "application/json" },
+    });
+
+  it("concurrent callers of one query share one upstream call", async () => {
+    const originalFetch = globalThis.fetch;
+    let sqlCalls = 0;
+    const gate = Promise.withResolvers<Response>();
+    globalThis.fetch = (async () => {
+      sqlCalls += 1;
+      return gate.promise;
+    }) as typeof fetch;
+    const env = createMockEnv([]);
+    try {
+      clearAnalyticsQueryCache();
+      const callers = [getOverview(env, "tenant_1", 30), getOverview(env, "tenant_1", 30)];
+      await Bun.sleep(10);
+      gate.resolve(rows());
+      const answers = await Promise.all(callers);
+      expect(answers.map((stats) => stats.totalViews)).toEqual([7, 7]);
+      expect(sqlCalls).toBe(1);
+    } finally {
+      globalThis.fetch = originalFetch;
+      clearAnalyticsQueryCache();
+    }
+  });
+
+  it("never strands a caller behind a leader whose request was canceled: it queries itself after the bounded wait", async () => {
+    const originalFetch = globalThis.fetch;
+    let sqlCalls = 0;
+    // The leader's request was canceled: its upstream call never settles.
+    globalThis.fetch = (async () => {
+      sqlCalls += 1;
+      return sqlCalls === 1 ? new Promise<Response>(() => undefined) : rows();
+    }) as typeof fetch;
+    const env = createMockEnv([]);
+    try {
+      clearAnalyticsQueryCache();
+      void getOverview(env, "tenant_1", 30);
+      await Bun.sleep(10);
+      expect(sqlCalls).toBe(1);
+      // The overview and its SQL query are coalesced at two levels, and the dead
+      // leader holds both: one bounded wait (3 s) each, never an open-ended one.
+      const started = performance.now();
+      const stats = await getOverview(env, "tenant_1", 30);
+      expect(performance.now() - started).toBeLessThan(8_000);
+      expect(stats.totalViews).toBe(7);
+      expect(sqlCalls).toBe(2);
+    } finally {
+      globalThis.fetch = originalFetch;
+      clearAnalyticsQueryCache();
+    }
+  }, 15_000);
+
+  it("waiting callers do not inherit the leader's failure: they elect one new query", async () => {
+    const originalFetch = globalThis.fetch;
+    let sqlCalls = 0;
+    const gate = Promise.withResolvers<Response>();
+    globalThis.fetch = (async () => {
+      sqlCalls += 1;
+      return sqlCalls === 1 ? gate.promise : rows();
+    }) as typeof fetch;
+    const env = createMockEnv([]);
+    try {
+      clearAnalyticsQueryCache();
+      const leader = getOverview(env, "tenant_1", 30);
+      await Bun.sleep(10);
+      const followers = [getOverview(env, "tenant_1", 30), getOverview(env, "tenant_1", 30)];
+      await Bun.sleep(10);
+      gate.reject(new Error("request canceled"));
+      await expect(leader).rejects.toThrow();
+      expect((await Promise.all(followers)).map((overview) => overview.totalViews)).toEqual([7, 7]);
+      expect(sqlCalls).toBe(2);
+    } finally {
+      globalThis.fetch = originalFetch;
+      clearAnalyticsQueryCache();
+    }
+  });
+
+  it("a failed query is not kept: the next caller queries afresh", async () => {
+    const originalFetch = globalThis.fetch;
+    let sqlCalls = 0;
+    globalThis.fetch = (async () => {
+      sqlCalls += 1;
+      if (sqlCalls === 1) throw new Error("upstream down");
+      return rows();
+    }) as typeof fetch;
+    const env = createMockEnv([]);
+    try {
+      clearAnalyticsQueryCache();
+      await expect(getOverview(env, "tenant_1", 30)).rejects.toThrow();
+      expect((await getOverview(env, "tenant_1", 30)).totalViews).toBe(7);
+      expect(sqlCalls).toBe(2);
     } finally {
       globalThis.fetch = originalFetch;
       clearAnalyticsQueryCache();

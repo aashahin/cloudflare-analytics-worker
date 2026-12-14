@@ -19,6 +19,7 @@ import type {
   ReferrerStat,
 } from "@/lib/schema.ts";
 import { SAFE_TENANT_ID } from "@/lib/utils.ts";
+import { IsolateLeaseCoalescer } from "@/lib/isolate-lease.ts";
 
 const DEFAULT_ANALYTICS_DATASET = "manhali_analytics";
 const SAFE_ANALYTICS_DATASET = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -83,23 +84,36 @@ const CACHE_NAMESPACE = "analytics-query-v1:manhali-analytics";
 const CACHE_ORIGIN = "https://analytics-query.manhali.internal/v1/";
 
 const queryL1 = new Map<string, { expiresAt: number; value: unknown }>();
-const queryInflight = new Map<string, Promise<unknown>>();
-let cacheHandle: Promise<Cache> | undefined;
+/** Hard ceiling per upstream call: keeps a stalled SQL API from chaining waits. */
+const SQL_API_TIMEOUT_MS = 10_000;
+/**
+ * Concurrent callers of one query share one upstream call by lease, never by
+ * awaiting the promise of the request that started it (`isolate-lease.ts`).
+ * A typical query answers well inside the follower wait. A leader silent past
+ * it is most likely a request that was canceled (a dashboard closed mid-load),
+ * which costs the next viewer this wait, not a stranded dashboard; a live query
+ * slower than it (up to `SQL_API_TIMEOUT_MS`) gets at most one more call per
+ * wait. A lease outlives the longest live call (cache read, then the SQL call).
+ */
+const queryFlights = new IsolateLeaseCoalescer<unknown>({
+  leaseTtlMs: 2 * SQL_API_TIMEOUT_MS,
+  followerWaitMs: 3_000,
+  maxKeys: QUERY_INFLIGHT_MAX,
+});
+// The opened cache, never the promise of opening it: a promise's continuations
+// run in the request that created it and are dropped once that request ends,
+// so a later request awaiting it could hang, and a failed open would be
+// remembered for the isolate's lifetime. Requests arriving before the first
+// open finishes each open it (cheap); the first handle is kept.
+let cacheHandle: Cache | undefined;
 
 function queryCacheHandle(): Promise<Cache> | undefined {
   try {
     if (typeof caches === "undefined" || typeof caches.open !== "function") {
       return undefined;
     }
-    if (cacheHandle === undefined) {
-      // A rejected handle must not be memoized: one failed open() would
-      // otherwise disable the colo cache for the isolate's entire lifetime.
-      cacheHandle = caches.open(CACHE_NAMESPACE).catch((error: unknown) => {
-        cacheHandle = undefined;
-        throw error;
-      });
-    }
-    return cacheHandle;
+    if (cacheHandle !== undefined) return Promise.resolve(cacheHandle);
+    return caches.open(CACHE_NAMESPACE).then((cache) => (cacheHandle ??= cache));
   } catch {
     return undefined;
   }
@@ -172,10 +186,10 @@ async function withCachedResult<T>(
   }
   if (hit) queryL1.delete(key);
 
-  const existing = queryInflight.get(key);
-  if (existing) return existing as Promise<T>;
-
-  const resolve = async (): Promise<T> => {
+  // Coordination state is bounded (`maxKeys`), so attacker-controlled
+  // tenant/window keys cannot grow the isolate: at saturation a caller loads
+  // alone, which costs only the coalescing.
+  return (await queryFlights.run(key, async (): Promise<T> => {
     const cached = await cacheApiGet<T>(key);
     if (cached !== undefined) {
       rememberL1(key, cached);
@@ -188,33 +202,17 @@ async function withCachedResult<T>(
       await cacheApiPut(key, value);
     }
     return value;
-  };
-
-  // Bound coordination state so attacker-controlled tenant/window keys cannot
-  // grow the isolate indefinitely. At saturation, correctness is preserved;
-  // only the coalescing optimization is skipped for the new key.
-  if (queryInflight.size >= QUERY_INFLIGHT_MAX) return resolve();
-
-  const pending = resolve();
-  queryInflight.set(key, pending);
-  try {
-    return await pending;
-  } finally {
-    if (queryInflight.get(key) === pending) queryInflight.delete(key);
-  }
+  })) as T;
 }
 
 /** Drop isolate L1 (Cache API entries expire via max-age). */
 export function clearAnalyticsQueryCache(): void {
   queryL1.clear();
-  queryInflight.clear();
+  queryFlights.clear();
   cacheHandle = undefined;
 }
 
 // ─── SQL API Client ──────────────────────────────────────────────────────────
-
-/** Hard ceiling per upstream call: keeps a stalled SQL API from chaining waits. */
-const SQL_API_TIMEOUT_MS = 10_000;
 
 async function fetchAnalyticsEngine(
   env: Env,
