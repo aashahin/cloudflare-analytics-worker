@@ -317,7 +317,24 @@ describe("the HTTP answers", () => {
 });
 
 describe("the analytics-read-failed signal", () => {
-  it("is one row per temporary episode, in the shape the alert check counts", async () => {
+  // The alert needs three temporary rows inside its 15-minute lookback, and a lasting failure may be seen by one isolate.
+  it("repeats while a temporary failure lasts, often enough for one isolate to raise the alert", async () => {
+    const env = environment(fakeAnalyticsSql(refusing(true)));
+    const writtenAt: number[] = [];
+    for (let second = 0; second < 30 * 60; second += 30) {
+      const before = points.length;
+      await failureOf(() => getOverview(env, "a", 30));
+      if (points.length > before) writtenAt.push(second);
+      pass(30);
+    }
+    for (let end = 15 * 60; end <= 30 * 60; end += 60) {
+      expect(writtenAt.filter((at) => at > end - 15 * 60 && at <= end).length).toBeGreaterThanOrEqual(3);
+    }
+    // A few rows, not one per failure.
+    expect(writtenAt.length).toBeLessThanOrEqual(8);
+  });
+
+  it("is one row per short temporary episode, in the shape the alert check counts", async () => {
     const sql = fakeAnalyticsSql(refusing(true));
     const env = environment(sql);
     for (const tenant of ["a", "b", "c"]) await failureOf(() => getOverview(env, tenant, 30));

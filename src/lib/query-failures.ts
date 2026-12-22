@@ -1,7 +1,8 @@
 // ─── Refused Queries ─────────────────────────────────────────────────────────
 // What the isolate remembers about a failing source, so that it is not
 // hammered: a block per statement (shared through the colo cache), a breaker
-// over all statements, and one operational signal per failure episode.
+// over all statements, and one operational signal per failure episode, repeated
+// while a temporary one lasts.
 //
 // Only settled values live here: no request ever awaits another's promise.
 
@@ -47,6 +48,13 @@ const BREAKER_FAILURES = 5;
 const BREAKER_WINDOW_MS = 60_000;
 const BREAKER_OPEN_MS = 30_000;
 
+/**
+ * A temporary episode still failing is signalled again after this long: the
+ * platform's alert needs three rows inside 15 minutes, and a lasting failure may
+ * be seen by a single isolate.
+ */
+const TEMPORARY_SIGNAL_EVERY_MS = 4 * 60_000;
+
 /** A permanent failure that stays quiet this long starts a new episode when it returns. */
 const PERMANENT_EPISODE_QUIET_MS = 10 * 60_000;
 
@@ -54,7 +62,8 @@ const blocks = new Map<string, FailureBlock>();
 /** When the temporary failures since the last success happened. */
 let recentFailures: number[] = [];
 let breakerOpenUntil = 0;
-let temporaryEpisode = false;
+/** When the running temporary episode was last signalled; never, outside one. */
+let temporarySignalledAt = Number.NEGATIVE_INFINITY;
 let permanentFailedAt = Number.NEGATIVE_INFINITY;
 
 const cacheKey = (key: string): string => `failed-${key}`;
@@ -112,8 +121,8 @@ export async function recordFailure(
       breakerOpenUntil = now + BREAKER_OPEN_MS;
       recentFailures = [];
     }
-    if (!temporaryEpisode) {
-      temporaryEpisode = true;
+    if (now - temporarySignalledAt >= TEMPORARY_SIGNAL_EVERY_MS) {
+      temporarySignalledAt = now;
       writeReadFailureSignal(env, "temporary");
     }
   }
@@ -126,7 +135,7 @@ export async function recordFailure(
 export async function recordSuccess(key: string, previous: FailureBlock | undefined): Promise<void> {
   recentFailures = [];
   breakerOpenUntil = 0;
-  temporaryEpisode = false;
+  temporarySignalledAt = Number.NEGATIVE_INFINITY;
   blocks.delete(key);
   if (previous !== undefined) await cacheDelete(cacheKey(key));
 }
@@ -136,6 +145,6 @@ export function clearFailureMemory(): void {
   blocks.clear();
   recentFailures = [];
   breakerOpenUntil = 0;
-  temporaryEpisode = false;
+  temporarySignalledAt = Number.NEGATIVE_INFINITY;
   permanentFailedAt = Number.NEGATIVE_INFINITY;
 }
