@@ -2,7 +2,7 @@
 // Tests for pure utility functions: bot filtering, fingerprinting, SQL escaping,
 // rate limiting logic, input validation, device parsing, and referrer cleaning.
 
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setSystemTime } from "bun:test";
 import { fakeAnalyticsSql, refusing, sqlFailure, type FakeAnalyticsSql } from "./fake-analytics-sql.ts";
 import worker, {
   canonicalQueryBucket,
@@ -424,7 +424,7 @@ describe("authenticated query cost guard", () => {
         createMockEnv([], { sql }),
       );
 
-      expect(response.status).toBe(500);
+      expect(response.status).toBe(503);
       expect(logged).toHaveLength(1);
       expect(logged[0]).toHaveLength(1);
       expect(JSON.parse(String(logged[0]?.[0]))).toEqual({
@@ -549,8 +549,7 @@ describe("query single-flight", () => {
       void getOverview(env, "tenant_1", 30).catch(() => undefined);
       await Bun.sleep(10);
       expect(sql.sql).toHaveLength(1);
-      // The overview and its SQL query are coalesced at two levels, and the dead
-      // leader holds both: one bounded wait (3 s) each, never an open-ended one.
+      // One bounded wait (3 s) behind the dead leader, never an open-ended one.
       const started = performance.now();
       const stats = await getOverview(env, "tenant_1", 30);
       expect(performance.now() - started).toBeLessThan(8_000);
@@ -561,36 +560,39 @@ describe("query single-flight", () => {
     }
   }, 15_000);
 
-  it("waiting callers do not inherit the leader's failure: they elect one new query", async () => {
+  it("waiting callers take the leader's refusal without a query of their own", async () => {
     const gate = Promise.withResolvers<{ total_views: number }[]>();
-    const sql = fakeAnalyticsSql();
-    sql.answer = () => (sql.sql.length === 1 ? gate.promise : rows());
+    const sql = fakeAnalyticsSql(() => gate.promise);
     const env = createMockEnv([], { sql });
     try {
       clearAnalyticsQueryCache();
-      const leader = getOverview(env, "tenant_1", 30);
+      const callers = [getOverview(env, "tenant_1", 30)];
       await Bun.sleep(10);
-      const followers = [getOverview(env, "tenant_1", 30), getOverview(env, "tenant_1", 30)];
+      callers.push(getOverview(env, "tenant_1", 30), getOverview(env, "tenant_1", 30));
       await Bun.sleep(10);
-      gate.reject(new Error("request canceled"));
-      await expect(leader).rejects.toThrow();
-      expect((await Promise.all(followers)).map((overview) => overview.totalViews)).toEqual([7, 7]);
-      expect(sql.sql).toHaveLength(2);
+      gate.reject(sqlFailure(true));
+      const results = await Promise.allSettled(callers);
+      expect(results.map((result) => result.status)).toEqual(["rejected", "rejected", "rejected"]);
+      expect(sql.sql).toHaveLength(1);
     } finally {
       clearAnalyticsQueryCache();
     }
   });
 
-  it("a failed query is not kept: the next caller queries afresh", async () => {
+  it("a failed query is never kept as an answer: it is asked again once the wait is over", async () => {
     const sql = fakeAnalyticsSql();
     sql.answer = () => (sql.sql.length === 1 ? Promise.reject(new Error("upstream down")) : rows());
     const env = createMockEnv([], { sql });
     try {
       clearAnalyticsQueryCache();
-      await expect(getOverview(env, "tenant_1", 30)).rejects.toThrow();
+      await expect(getOverview(env, "tenant_1", 30)).rejects.toThrow("permanent");
+      await expect(getOverview(env, "tenant_1", 30)).rejects.toThrow("permanent");
+      expect(sql.sql).toHaveLength(1);
+      setSystemTime(new Date(Date.now() + 60_000));
       expect((await getOverview(env, "tenant_1", 30)).totalViews).toBe(7);
       expect(sql.sql).toHaveLength(2);
     } finally {
+      setSystemTime();
       clearAnalyticsQueryCache();
     }
   });
@@ -705,27 +707,24 @@ describe("a refused Analytics Engine query", () => {
     await expect(getOverview(env, "tenant_1", 30)).rejects.toThrow("permanent");
   });
 
-  it("waits once and recovers from a temporary failure", async () => {
-    const sql = fakeAnalyticsSql();
-    sql.answer = () => (sql.sql.length === 1 ? Promise.reject(sqlFailure(true)) : answer(7)());
-    const started = performance.now();
-    expect((await getOverview(createMockEnv([], { sql }), "tenant_1", 30)).totalViews).toBe(7);
-    expect(performance.now() - started).toBeGreaterThan(450);
-    expect(sql.sql).toHaveLength(2);
+  it("does not try again inside a request", async () => {
+    const sql = fakeAnalyticsSql(refused);
+    await expect(getOverview(createMockEnv([], { sql }), "tenant_1", 30)).rejects.toThrow("temporary");
+    expect(sql.sql).toHaveLength(1);
   });
 
-  it("stops re-running the sections when the failure holds, and never retries a permanent one", async () => {
+  it("runs each section's query once, however it fails", async () => {
     const originalError = console.error;
     console.error = () => undefined;
     try {
-      const temporary = fakeAnalyticsSql(refused);
-      const sections = await getDashboardSections(createMockEnv([], { sql: temporary }), "tenant_1", 30, 20);
-      expect(Object.values(sections.errors)).toEqual([true, true, true, true, true]);
-      expect(temporary.sql).toHaveLength(6);
-
-      const permanent = fakeAnalyticsSql(refusing(false));
-      await getDashboardSections(createMockEnv([], { sql: permanent }), "tenant_1", 30, 20);
-      expect(permanent.sql).toHaveLength(5);
+      for (const retryable of [true, false]) {
+        stored.clear();
+        clearAnalyticsQueryCache();
+        const sql = fakeAnalyticsSql(refusing(retryable));
+        const sections = await getDashboardSections(createMockEnv([], { sql }), "tenant_1", 30, 20);
+        expect(Object.values(sections.errors)).toEqual([true, true, true, true, true]);
+        expect(sql.sql).toHaveLength(5);
+      }
     } finally {
       console.error = originalError;
     }
@@ -1999,13 +1998,14 @@ describe("authenticated API surface", () => {
         createMockEnv([], { sql }),
       );
 
-      expect(response.status).toBe(500);
+      expect(response.status).toBe(503);
       expect(JSON.parse(logged[0] ?? "{}")).toMatchObject({
         event: "analytics_api_request_failed",
         path: "/api/realtime",
         errorName: "AnalyticsEngineQueryError",
         failure: "timeout",
       });
+      // One per realtime statement.
       expect(sql.sql).toHaveLength(2);
     } finally {
       globalThis.setTimeout = originalSetTimeout;

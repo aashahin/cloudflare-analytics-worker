@@ -267,9 +267,16 @@ The worker returns `204 No Content` for successful collect requests.
 - custom events
 - batched dashboard sections
 
-Overview, realtime, and sections results are cached 60s (bounded isolate Map L1 + Workers Cache API) so dashboard polls do not re-bill Analytics Engine SQL. `/api/sections` still needs five exact grouped queries: Analytics Engine does not support `UNION`/`JOIN`, and combining the dimensions into one bounded result would silently truncate or approximate per-section counts. The longer shared cache, canonical parameter buckets, in-flight coalescing, and query quota bound that unavoidable fan-out.
+Each statement's answer is cached 60s (bounded isolate Map L1 + Workers Cache API), with the moment it was read, so dashboard polls do not re-query Analytics Engine. `/api/sections` still needs five exact grouped queries: Analytics Engine does not support `UNION`/`JOIN`, and combining the dimensions into one bounded result would silently truncate or approximate per-section counts. The shared cache, canonical parameter buckets, in-flight coalescing, and query quota bound that unavoidable fan-out. Object answers (overview, realtime, sections) report `asOf`, the age of their oldest read.
 
-When a query fails temporarily (the binding marks the error `retryable`) or runs past 10 s, the last answer it gave for the same statement stands in: up to one hour for period figures, five minutes for the online-now count. Each use logs `analytics_last_good_served`. A temporary failure is tried again once, after 500 ms; a permanent failure is never hidden.
+### Refused queries
+
+A query is never tried twice inside one request.
+
+- **Temporary** (the binding marks the error `retryable`, or the query runs past 10 s): the statement is not asked again for 15 s, then 30, 60 and 120 s on consecutive failures, starting over after a success. The block is remembered in the isolate and in the colo cache. Five temporary failures with no success within 60 s stop every query of the isolate for 30 s. Meanwhile the last answer the statement gave stands in, with its own age and `stale: true`, for up to one hour (five minutes for the online-now count); it is never cached as a fresh answer. With none, the route answers `503` with `Retry-After`.
+- **Permanent** (anything else): never answered by an older read, not asked again for 60 s, `502`.
+
+The first failure of an episode writes one `analytics-read-failed` row (`temporary` or `permanent`) to the `TENANT_ANALYTICS` dataset for the alert check of `manhali-async` (docs/cloudflare/alerts.md in the platform repository). A temporary episode ends with the next successful query; a permanent one after ten minutes without a permanent failure.
 
 Visitor counts returned as `uniqueVisitors` are unique daily visitors. The underlying visitor hash intentionally rotates every UTC day, so these values should not be interpreted as a cross-day person count.
 

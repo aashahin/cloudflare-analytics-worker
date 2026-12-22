@@ -179,6 +179,14 @@ bucket in the same namespace. They fail closed outside local development when
 the binding is unavailable. Each upstream Analytics Engine SQL call is capped at
 10 seconds, so `/api/sections` degrades section-by-section instead of stalling.
 
+`/api/overview`, `/api/sections` and `/api/realtime` carry `asOf` (when the oldest
+read behind the answer happened) and `stale` (a last good answer stands in for a
+refused query). A refused read with nothing to stand in answers `503` with
+`Retry-After` and `{ error, retryable: true, retryAfter }` when it can clear on
+its own, and `502` with `{ error, retryable: false }` when it cannot.
+`/api/sections` answers `200` with a flag per failed section, plus `retryable`
+and `retryAfter`. See "Refused queries" in ANALYTICS_ARCHITECTURE.md.
+
 ### Admin API
 
 Admin routes require the admin `AUTH_TOKEN`. Scoped tenant tokens are rejected.
@@ -227,6 +235,7 @@ Tenant resolution priority on collect:
 | ------------------------ | ---------------- | -------------------------------------------- |
 | `ANALYTICS`              | Analytics Engine | Event storage via `writeDataPoint()`         |
 | `ANALYTICS_SQL`          | Analytics SQL    | Dashboard reads, without an API token        |
+| `TENANT_ANALYTICS`       | Analytics Engine | `analytics-read-failed` rows for the platform alert check |
 | `DOMAINS_KV`             | KV               | Per-tenant domain allowlist                  |
 | `COLLECT_RATE_LIMIT`     | Rate Limit       | Public collect quota per client IP           |
 | `SITE_COLLECT_RATE_LIMIT` | Rate Limit      | Site and origin quota before KV lookup       |

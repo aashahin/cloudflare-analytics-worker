@@ -8,6 +8,9 @@ export interface Env {
   /** Analytics SQL reads (`analytics` in wrangler.jsonc). Every read fails while it is absent. */
   ANALYTICS_SQL?: AnalyticsSQLBinding;
 
+  /** The environment's tenant analytics dataset, written only for the alert check's signal rows. */
+  TENANT_ANALYTICS?: AnalyticsEngineDataset;
+
   // KV namespace for domain allowlist
   DOMAINS_KV: KVNamespace;
 

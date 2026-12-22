@@ -198,40 +198,21 @@ describe("MCR-R24 / MCR-003 analytics query dataset", () => {
 
     expect(captured.sql).toHaveLength(2);
     expect(maxActive).toBe(2);
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       currentVisitors: 3,
       topPages: [{ pagePath: "/courses", visitors: 2 }],
     });
   });
 
-  it("re-runs a query that failed temporarily in the burst, one at a time", async () => {
+  it("never re-runs inside a request: one refused statement fails the realtime read", async () => {
     const env = createQueryEnv(SANDBOX_DATASET);
-    const together = barrier(2);
-    let active = 0;
-    let maxActiveRetry = 0;
-    let burstSettled = false;
-
-    const captured = captureSql(env, async (sql) => {
-      active += 1;
-      const inBurst = !burstSettled;
-      if (!inBurst) maxActiveRetry = Math.max(maxActiveRetry, active);
-      // The first caller of the burst is turned away while both are in flight.
-      const overloaded = inBurst && sql.includes("AS current_visitors");
-      if (inBurst) await together();
-      active -= 1;
-      if (inBurst && active === 0) burstSettled = true;
-      if (overloaded) throw sqlFailure(true);
+    const captured = captureSql(env, (sql) => {
+      if (sql.includes("AS current_visitors")) throw sqlFailure(true);
       return realtimeData(sql);
     });
 
-    const result = await getRealtime(env, "tenant_realtime_overloaded");
-
-    expect(captured.sql).toHaveLength(3);
-    expect(maxActiveRetry).toBe(1);
-    expect(result).toEqual({
-      currentVisitors: 3,
-      topPages: [{ pagePath: "/courses", visitors: 2 }],
-    });
+    await expect(getRealtime(env, "tenant_realtime_overloaded")).rejects.toThrow("temporary");
+    expect(captured.sql).toHaveLength(2);
   });
 
   it("does not retry a failure that cannot clear on its own", async () => {
@@ -438,38 +419,21 @@ describe("MCR-R24 / MCR-003 analytics query dataset", () => {
     return { calls: () => geoCalls };
   }
 
-  it("a section rejected once as overloaded is re-run and reports no error", async () => {
+  it("a refused section reports the error and is not asked again while the refusal is remembered", async () => {
     const env = createQueryEnv(SANDBOX_DATASET);
-    const logged: string[] = [];
     const originalError = console.error;
+    const logged: string[] = [];
     console.error = (line: unknown) => logged.push(String(line));
     try {
       const geo = geoFailing(env, 1);
-      const sections = await getDashboardSections(env, "tenant_geo_once", 7, 10);
-
-      expect(geo.calls()).toBe(2);
-      expect(sections.errors.geo).toBe(false);
-      expect(logged).toEqual([]);
-    } finally {
-      console.error = originalError;
-    }
-  });
-
-  it("a section still rejected after its re-run reports the error and is not cached", async () => {
-    const env = createQueryEnv(SANDBOX_DATASET);
-    const originalError = console.error;
-    const logged: string[] = [];
-    console.error = (line: unknown) => logged.push(String(line));
-    try {
-      const geo = geoFailing(env, 2);
-      const first = await getDashboardSections(env, "tenant_geo_twice", 7, 10);
-
-      expect(geo.calls()).toBe(2);
+      const first = await getDashboardSections(env, "tenant_geo_once", 7, 10);
+      expect(geo.calls()).toBe(1);
       expect(first.errors.geo).toBe(true);
       expect(logged).toHaveLength(1);
 
-      const second = await getDashboardSections(env, "tenant_geo_twice", 7, 10);
-      expect(second.errors.geo).toBe(false);
+      const second = await getDashboardSections(env, "tenant_geo_once", 7, 10);
+      expect(geo.calls()).toBe(1);
+      expect(second).toMatchObject({ errors: { geo: true, pages: false }, retryable: true, retryAfter: 15 });
     } finally {
       console.error = originalError;
     }
@@ -499,7 +463,7 @@ describe("MCR-R24 / MCR-003 analytics query dataset", () => {
         : [{ total_views: "4", unique_visitors: "2", beacon_seconds: "0", beacons: "0" }],
     );
 
-    expect(await getOverview(env, "tenant_timed", 30)).toEqual({
+    expect(await getOverview(env, "tenant_timed", 30)).toMatchObject({
       totalViews: 4,
       uniqueVisitors: 2,
       avgTimeOnPage: 23,

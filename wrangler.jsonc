@@ -51,9 +51,11 @@
     "logs": { "enabled": true, "head_sampling_rate": 0.05, "invocation_logs": false }
   },
   // ─── Analytics Engine ────────────────────────────────────────────────────────
-  // Dataset is auto-created on first writeDataPoint() call.
+  // Dataset is auto-created on first writeDataPoint() call. TENANT_ANALYTICS is the platform's tenant dataset of the
+  // same environment: this Worker only adds `ops` rows to it, which the alert check of manhali-async counts.
   "analytics_engine_datasets": [
-    { "binding": "ANALYTICS", "dataset": "manhali_analytics" }
+    { "binding": "ANALYTICS", "dataset": "manhali_analytics" },
+    { "binding": "TENANT_ANALYTICS", "dataset": "manhali_tenant_analytics_production" }
   ],
   // SQL reads of the same data, without an API token. The binding can read every dataset in the account, so
   // src/lib/query.ts names only this environment's dataset. It always queries the remote service.
@@ -96,7 +98,8 @@
       // the inheritable production CPU limit above and the platform default applies.
       "limits": {},
       "analytics_engine_datasets": [
-        { "binding": "ANALYTICS", "dataset": "manhali_analytics_sandbox" }
+        { "binding": "ANALYTICS", "dataset": "manhali_analytics_sandbox" },
+        { "binding": "TENANT_ANALYTICS", "dataset": "manhali_tenant_analytics_sandbox" }
       ],
       "analytics": { "binding": "ANALYTICS_SQL" },
       "kv_namespaces": [

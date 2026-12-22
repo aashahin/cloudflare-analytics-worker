@@ -297,6 +297,7 @@ export default {
       }
     } catch (error) {
       logApiError(pathname, error);
+      if (error instanceof AnalyticsEngineQueryError) return queryFailureResponse(request, error);
       return privateJsonResponse(
         request,
         {
@@ -343,6 +344,25 @@ export class TenantIngestEntrypoint extends WorkerEntrypoint<Env> {
     }
     return handleCollect(request, this.env, readForwardedVisitorGeo(request));
   }
+}
+
+/**
+ * A refused query: 503 with the wait while it can clear on its own, 502 when it
+ * fails the same way again. The body carries the classification only.
+ */
+function queryFailureResponse(request: Request, error: AnalyticsEngineQueryError): Response {
+  if (error.failure === "permanent") {
+    return privateJsonResponse(request, { error: "Analytics query failed", retryable: false }, 502);
+  }
+  // Every temporary refusal that leaves the reader carries its wait.
+  const retryAfter = error.retryAfter ?? 1;
+  const response = privateJsonResponse(
+    request,
+    { error: "Analytics temporarily unavailable", retryable: true, retryAfter },
+    503,
+  );
+  response.headers.set("Retry-After", String(retryAfter));
+  return response;
 }
 
 function logApiError(pathname: string, error: unknown): void {

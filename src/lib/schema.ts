@@ -24,6 +24,12 @@ export type DeviceType = (typeof DEVICE_TYPES)[keyof typeof DEVICE_TYPES];
 
 // ─── Query Result Types ──────────────────────────────────────────────────────
 
+/** Added to the object answers: when the oldest contributing read happened, and whether any of it stands in for a refused query. */
+export interface Freshness {
+  asOf: string;
+  stale: boolean;
+}
+
 export interface OverviewStats {
   totalViews: number;
   uniqueVisitors: number;
