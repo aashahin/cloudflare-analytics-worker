@@ -73,12 +73,6 @@ function barrier(parties: number): () => Promise<void> {
   };
 }
 
-function realtimeData(sql: string): AnalyticsRow[] {
-  return sql.includes("AS current_visitors")
-    ? [{ current_visitors: "3" }]
-    : [{ page_path: "/courses", visitors: "2" }];
-}
-
 /** Binds a fake ANALYTICS_SQL to `env` and returns it. */
 function captureSql(env: Env, answer?: AnalyticsAnswer): FakeAnalyticsSql {
   const fake = fakeAnalyticsSql(answer);
@@ -181,38 +175,12 @@ describe("MCR-R24 / MCR-003 analytics query dataset", () => {
     }
   });
 
-  it("issues the two independent realtime Analytics Engine SQL requests together", async () => {
-    const env = createQueryEnv(SANDBOX_DATASET);
-    const together = barrier(2);
-    let active = 0;
-    let maxActive = 0;
-    const captured = captureSql(env, async (sql) => {
-      active += 1;
-      maxActive = Math.max(maxActive, active);
-      await together();
-      active -= 1;
-      return realtimeData(sql);
-    });
-
-    const result = await getRealtime(env, "tenant_realtime_parallel");
-
-    expect(captured.sql).toHaveLength(2);
-    expect(maxActive).toBe(2);
-    expect(result).toMatchObject({
-      currentVisitors: 3,
-      topPages: [{ pagePath: "/courses", visitors: 2 }],
-    });
-  });
-
   it("never re-runs inside a request: one refused statement fails the realtime read", async () => {
     const env = createQueryEnv(SANDBOX_DATASET);
-    const captured = captureSql(env, (sql) => {
-      if (sql.includes("AS current_visitors")) throw sqlFailure(true);
-      return realtimeData(sql);
-    });
+    const captured = captureSql(env, refusing(true));
 
     await expect(getRealtime(env, "tenant_realtime_overloaded")).rejects.toThrow("temporary");
-    expect(captured.sql).toHaveLength(2);
+    expect(captured.sql).toHaveLength(1);
   });
 
   it("does not retry a failure that cannot clear on its own", async () => {
@@ -222,7 +190,7 @@ describe("MCR-R24 / MCR-003 analytics query dataset", () => {
     await expect(getRealtime(env, "tenant_realtime_broken")).rejects.toThrow(
       "permanent",
     );
-    expect(captured.sql).toHaveLength(2);
+    expect(captured.sql).toHaveLength(1);
   });
 
   it("production default stays manhali_analytics when ANALYTICS_DATASET is unset", async () => {
@@ -272,14 +240,15 @@ describe("MCR-R24 / MCR-003 analytics query dataset", () => {
 
     await runEveryQuery(env, "tenant_dialect");
 
-    expect(captured.sql).toHaveLength(8);
+    expect(captured.sql).toHaveLength(7);
     for (const sql of captured.sql) {
-      expect(sql).toContain("WHERE blob1 = 'tenant_dialect'");
+      // The one statement over every academy is the "online now" count, cut to the caller's row in the Worker.
+      if (!sql.includes("GROUP BY index1")) expect(sql).toContain("WHERE blob1 = 'tenant_dialect'");
       expect(sql).toMatch(/timestamp >= NOW\(\) - INTERVAL '\d+' (DAY|MINUTE)/);
       expect(sql).not.toContain("_sample_interval");
       expect(sql).not.toContain("toDateTime");
       // An alias of a plain column is not found by GROUP BY or ORDER BY.
-      expect(sql).not.toMatch(/GROUP BY (?!blob)/);
+      expect(sql).not.toMatch(/GROUP BY (?!blob|index1)/);
       expect(sql).not.toMatch(/ORDER BY (?!(?:views|visitors|total_events) DESC)/);
     }
   });
@@ -452,7 +421,7 @@ describe("MCR-R24 / MCR-003 analytics query dataset", () => {
     expect(captured.sql[0]).toContain("countIf(blob11 = 'beacon') AS beacons");
     expect(captured.sql[0]).not.toMatch(/AVG\(/);
     expect(captured.sql[0]).not.toMatch(/GROUP BY page_path/);
-    expect(overview.topPages).toEqual([]);
+    expect(overview).not.toHaveProperty("topPages");
   });
 
   it("reports the weighted mean time on page, and zero with no beacon", async () => {
@@ -467,7 +436,6 @@ describe("MCR-R24 / MCR-003 analytics query dataset", () => {
       totalViews: 4,
       uniqueVisitors: 2,
       avgTimeOnPage: 23,
-      topPages: [],
     });
     expect((await getOverview(env, "tenant_untimed", 30)).avgTimeOnPage).toBe(0);
   });
@@ -523,7 +491,7 @@ describe("MCR-R24 / MCR-003 analytics query dataset", () => {
     await getRealtime(env, "tenant_rt");
     await getDashboardSections(env, "tenant_sec", 7, 10);
     const billed = captured.sql.length;
-    expect(billed).toBe(2 + 5);
+    expect(billed).toBe(1 + 5);
 
     clearAnalyticsQueryCache();
     await getRealtime(env, "tenant_rt");

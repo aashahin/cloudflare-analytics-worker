@@ -80,7 +80,7 @@ There is no D1 or other persistent application database in this worker.
 - `GET /api/events`
 - `GET /api/sections`
 
-All query routes require `tenant_id`, except that `/api/realtime` only needs `tenant_id` and no extra filters.
+All query routes require `tenant_id`; `/api/realtime` takes no other filter.
 
 ### Admin routes
 
@@ -263,11 +263,22 @@ The worker returns `204 No Content` for successful collect requests.
 - referrers and UTM sources
 - geographic breakdown
 - device breakdown
-- realtime visitors
+- visitors online now
 - custom events
 - batched dashboard sections
 
 Each statement's answer is cached 60s (bounded isolate Map L1 + Workers Cache API), with the moment it was read, so dashboard polls do not re-query Analytics Engine. `/api/sections` still needs five exact grouped queries: Analytics Engine does not support `UNION`/`JOIN`, and combining the dimensions into one bounded result would silently truncate or approximate per-section counts. The shared cache, canonical parameter buckets, in-flight coalescing, and query quota bound that unavoidable fan-out. Object answers (overview, realtime, sections) report `asOf`, the age of their oldest read.
+
+### Online now
+
+One statement counts the visitors of the last 30 minutes for every academy of the environment (`GROUP BY index1`, up to
+10,000 rows), so however many dashboards are open it is one query a minute in each isolate or colo. The answer stays in
+the Worker (isolate L1 and colo cache): a request gets its own academy's number, `0` when the academy is not listed, and
+never another row. An answer that reached 10,000 rows may be cut off, so an academy missing from it is counted by a
+statement of its own instead.
+
+A cold dashboard page therefore costs one overview statement, five section statements and the shared live one; a page
+opened again within 60 seconds costs none.
 
 ### Refused queries
 
@@ -320,11 +331,13 @@ per-location and eventually consistent, so they are an approximate abuse bound
 rather than exact accounting. Authenticated server-to-server ingest skips both
 public limits and the UA bot filter (library user agents such as `undici` or
 `curl` are legitimate there and would otherwise be dropped silently).
-Authenticated query routes have separate counters per location: 60
-requests/minute for scoped tokens (a SHA-256-derived token subject plus its
-tenant/token pair, so changing tenant IDs cannot evade the token-wide cap) and a
-higher 240 requests/minute namespace for the shared admin token, which would
-otherwise throttle every tenant's dashboard at once. Failed authentication
+Authenticated query routes have separate counters per location. Every
+tenant/token pair (the token subject is SHA-256-derived) gets 60 requests/minute,
+the shared admin token included, and each token also has a total: 60/minute for a
+scoped token, so changing tenant IDs cannot evade it, and 6000/minute for the
+admin token, a runaway guard only since it serves every tenant. The pair is
+charged first, so one academy's refused requests never use up the shared total.
+Failed authentication
 attempts consume a 60 requests/minute per-IP bucket in the query namespace. All
 bindings fail closed outside local development, exceeded limits return `429` with
 the appropriate CORS policy, and each Analytics Engine SQL call aborts after 10

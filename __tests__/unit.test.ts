@@ -486,7 +486,8 @@ describe("authenticated query cost guard", () => {
       );
 
       expect(response.status).toBe(429);
-      expect(limiter.keys).toHaveLength(2);
+      // Refused on the academy's own quota, before the token-wide one is charged.
+      expect(limiter.keys).toHaveLength(1);
       expect(sql.sql).toHaveLength(0);
     } finally {
       clearAnalyticsQueryCache();
@@ -610,7 +611,7 @@ describe("query single-flight", () => {
 });
 
 describe("a refused Analytics Engine query", () => {
-  const answer = (views: number) => () => [{ total_views: views, current_visitors: views }];
+  const answer = (views: number) => () => [{ total_views: views }];
   const refused = refusing(true);
   const originalWarn = console.warn;
   const originalCaches = Object.getOwnPropertyDescriptor(globalThis, "caches");
@@ -687,7 +688,7 @@ describe("a refused Analytics Engine query", () => {
   });
 
   it("keeps the online-now count for five minutes only", async () => {
-    const sql = fakeAnalyticsSql(answer(3));
+    const sql = fakeAnalyticsSql(() => [{ index1: "tenant_1", visitors: 3 }]);
     const env = createMockEnv([], { sql });
     expect((await getRealtime(env, "tenant_1")).currentVisitors).toBe(3);
 
@@ -1914,11 +1915,6 @@ describe("authenticated API surface", () => {
   });
 
   it("routes each token type through its own query limiter", async () => {
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async () =>
-      new Response(JSON.stringify({ data: [] }), {
-        headers: { "content-type": "application/json" },
-      })) as typeof fetch;
     try {
       const scopedToken = await createScopedToken(
         "admin-secret",
@@ -1942,16 +1938,17 @@ describe("authenticated API surface", () => {
           env,
         );
 
+      // Both token types are held to the academy's own quota.
       expect((await query(scopedThrottled, scopedToken)).status).toBe(429);
       expect(
         (await query(scopedThrottled, scopedThrottled.AUTH_TOKEN)).status,
-      ).toBe(200);
+      ).toBe(429);
+      // Only the admin token also counts against the admin namespace.
       expect(
         (await query(adminThrottled, adminThrottled.AUTH_TOKEN)).status,
       ).toBe(429);
       expect((await query(adminThrottled, scopedToken)).status).toBe(200);
     } finally {
-      globalThis.fetch = originalFetch;
       clearAnalyticsQueryCache();
     }
   });
@@ -2005,8 +2002,7 @@ describe("authenticated API surface", () => {
         errorName: "AnalyticsEngineQueryError",
         failure: "timeout",
       });
-      // One per realtime statement.
-      expect(sql.sql).toHaveLength(2);
+      expect(sql.sql).toHaveLength(1);
     } finally {
       globalThis.setTimeout = originalSetTimeout;
       console.error = originalConsoleError;

@@ -217,17 +217,16 @@ export default {
         if (method !== "GET" && method !== "HEAD") {
           return methodNotAllowed(privateCorsHeaders(request), "GET, HEAD");
         }
-        // Scoped tokens keep the tight per-token ceiling; the shared admin
-        // token gets its own higher namespace so one dashboard token serving
-        // every tenant does not become a global 60/min throttle.
-        const queryLimiter = auth.tenantScope
+        // A scoped token's own total stays under the tight ceiling. The admin
+        // token serves every academy, so its total is only a runaway guard.
+        const tokenLimiter = auth.tenantScope
           ? env.QUERY_RATE_LIMIT
           : (env.QUERY_RATE_LIMIT_ADMIN ?? env.QUERY_RATE_LIMIT);
         const limited = await applyQueryRateLimit(
           request,
           env,
           tenantId!,
-          queryLimiter,
+          tokenLimiter,
         );
         if (limited) return limited;
       }
@@ -623,11 +622,15 @@ async function applySiteCollectRateLimit(
   return limited;
 }
 
+/**
+ * Each academy has its own quota per token. It is charged first, so requests it
+ * refuses never use up the token-wide bucket the other academies share.
+ */
 async function applyQueryRateLimit(
   request: Request,
   env: Env,
   tenantId: string,
-  limiter: RateLimit | undefined,
+  tokenLimiter: RateLimit | undefined,
 ): Promise<Response | null> {
   const authorization = request.headers.get("Authorization") ?? "";
   const tokenSubject = authorization.startsWith("Bearer ")
@@ -640,16 +643,16 @@ async function applyQueryRateLimit(
   const tokenHash = Array.from(new Uint8Array(digest).slice(0, 16), (byte) =>
     byte.toString(16).padStart(2, "0"),
   ).join("");
-  if (!limiter || typeof limiter.limit !== "function") {
+  const tenantLimiter = env.QUERY_RATE_LIMIT;
+  if (typeof tenantLimiter?.limit !== "function" || typeof tokenLimiter?.limit !== "function") {
     return rateLimitUnavailable(request, env, "query_rate_limit");
   }
 
   try {
-    const results = await Promise.all([
-      limiter.limit({ key: `token:${tokenHash}` }),
-      limiter.limit({ key: `tenant:${tenantId}:token:${tokenHash}` }),
-    ]);
-    if (results.some(({ success }) => !success)) {
+    const own = await tenantLimiter.limit({ key: `tenant:${tenantId}:token:${tokenHash}` });
+    const allowed =
+      own.success && (await tokenLimiter.limit({ key: `token:${tokenHash}` })).success;
+    if (!allowed) {
       return privateJsonResponse(request, { error: "Too many requests" }, 429);
     }
   } catch (error) {

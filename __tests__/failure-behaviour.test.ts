@@ -199,13 +199,6 @@ describe("a permanent failure", () => {
     await failureOf(() => getOverview(env, "tenant_1", 30));
     expect(sql.sql).toHaveLength(3);
   });
-
-  it("wins over a temporary one when two statements of one answer fail differently", async () => {
-    const sql = fakeAnalyticsSql((statement) => {
-      throw sqlFailure(!statement.includes("GROUP BY"));
-    });
-    expect((await failureOf(() => getRealtime(environment(sql), "tenant_1"))).failure).toBe("permanent");
-  });
 });
 
 describe("the sections", () => {

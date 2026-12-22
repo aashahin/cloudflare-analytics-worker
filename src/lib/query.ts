@@ -1,8 +1,9 @@
 // ─── Analytics Engine Query Helper ───────────────────────────────────────────
 // Reads Analytics Engine through the Analytics SQL binding (`ANALYTICS_SQL`).
-// All queries are scoped to a single tenant via blob1 = tenant_id, written into
+// A query is scoped to a single tenant via blob1 = tenant_id, written into
 // the statement as a literal: the caches key on the statement text, so bound
-// `params` would give two academies the same key.
+// `params` would give two academies the same key. The one exception is the
+// fleet-wide "online now" count, which is cut to the caller's own row here.
 //
 // Dialect: COUNT, SUM, countIf and sumIf are sample-weighted by the engine
 // (there is no `_sample_interval` column), every statement needs a lower
@@ -110,6 +111,8 @@ const QUERY_INFLIGHT_MAX = 100;
 const LAST_GOOD_SECONDS = 60 * 60;
 /** The "online now" count goes out of date fast, so its stand-in is short. */
 const REALTIME_LAST_GOOD_SECONDS = 5 * 60;
+/** Rows the fleet's "online now" count may return; an answer this long may have been cut off. */
+const ONLINE_FLEET_LIMIT = 10_000;
 /** Hard ceiling per query: keeps a stalled query from chaining waits. */
 const SQL_TIMEOUT_MS = 10_000;
 
@@ -337,27 +340,6 @@ function retryAdvice(reasons: readonly unknown[]): { retryable: boolean; retryAf
   return waits.length === 0 ? { retryable: false } : { retryable: true, retryAfter: Math.max(...waits) };
 }
 
-/**
- * The values of two independent reads, or the failure that says most about
- * them: a permanent one, else the temporary one with the longest wait.
- */
-function bothValues<A, B>(
-  first: PromiseSettledResult<A>,
-  second: PromiseSettledResult<B>,
-): [A, B] {
-  if (first.status === "fulfilled" && second.status === "fulfilled") {
-    return [first.value, second.value];
-  }
-  const reasons = [first, second].flatMap((result) =>
-    result.status === "rejected" ? [result.reason as unknown] : [],
-  );
-  const weight = (reason: unknown): number => {
-    if (!(reason instanceof AnalyticsEngineQueryError)) return Number.MAX_SAFE_INTEGER;
-    return reason.failure === "permanent" ? Number.MAX_SAFE_INTEGER - 1 : (reason.retryAfter ?? 0);
-  };
-  throw reasons.sort((a, b) => weight(b) - weight(a))[0];
-}
-
 // ─── Pre-built Queries ───────────────────────────────────────────────────────
 
 /**
@@ -401,7 +383,6 @@ export async function getOverview(
     totalViews: Number(overview?.total_views ?? 0),
     uniqueVisitors: Number(overview?.unique_visitors ?? 0),
     avgTimeOnPage: Number.isFinite(avgTime) ? Math.round(avgTime) : 0,
-    topPages: [],
     ...freshness([reading]),
   };
 }
@@ -580,6 +561,10 @@ async function readDeviceBreakdown(
 
 /**
  * Real-time stats — visitors in the last 30 minutes.
+ *
+ * One statement counts every academy of the environment, so the dashboards
+ * open at a time cost one query between them. Its answer stays in this Worker:
+ * a caller gets its own academy's number only, 0 when it is not listed.
  */
 export async function getRealtime(
   env: Env,
@@ -587,42 +572,34 @@ export async function getRealtime(
 ): Promise<RealtimeStat & Freshness> {
   validateTenantId(tenantId);
 
-  const totalSql = `
+  const fleetSql = `
+    SELECT index1, COUNT(DISTINCT blob3) AS visitors
+    FROM ${datasetSource(env)}
+    WHERE blob11 = 'pageview'
+      AND timestamp >= NOW() - INTERVAL '30' MINUTE
+    GROUP BY index1
+    ORDER BY visitors DESC
+    LIMIT ${ONLINE_FLEET_LIMIT}
+  `;
+
+  const fleet = await readStatement(env, fleetSql, REALTIME_LAST_GOOD_SECONDS);
+  const row = fleet.value.data.find((candidate) => candidate.index1 === tenantId);
+  if (row !== undefined || fleet.value.data.length < ONLINE_FLEET_LIMIT) {
+    return { currentVisitors: Number(row?.visitors ?? 0), ...freshness([fleet]) };
+  }
+
+  // The fleet answer was cut off, so a missing academy is counted on its own.
+  const ownSql = `
     SELECT COUNT(DISTINCT blob3) AS current_visitors
     FROM ${datasetSource(env)}
     WHERE blob1 = '${escapeSql(tenantId)}'
       AND blob11 = 'pageview'
       AND timestamp >= NOW() - INTERVAL '30' MINUTE
   `;
-
-  const pagesSql = `
-    SELECT
-      blob2 AS page_path,
-      COUNT(DISTINCT blob3) AS visitors
-    FROM ${datasetSource(env)}
-    WHERE blob1 = '${escapeSql(tenantId)}'
-      AND blob11 = 'pageview'
-      AND timestamp >= NOW() - INTERVAL '30' MINUTE
-    GROUP BY blob2
-    ORDER BY visitors DESC
-    LIMIT 10
-  `;
-
-  // The queries are independent, so they run together; both settle before either failure is raised.
-  const [total, pages] = bothValues(
-    ...(await Promise.allSettled([
-      readStatement(env, totalSql, REALTIME_LAST_GOOD_SECONDS),
-      readStatement(env, pagesSql, REALTIME_LAST_GOOD_SECONDS),
-    ])),
-  );
-
+  const own = await readStatement(env, ownSql, REALTIME_LAST_GOOD_SECONDS);
   return {
-    currentVisitors: Number(total.value.data[0]?.current_visitors ?? 0),
-    topPages: pages.value.data.map((row) => ({
-      pagePath: String(row.page_path),
-      visitors: Number(row.visitors),
-    })),
-    ...freshness([total, pages]),
+    currentVisitors: Number(own.value.data[0]?.current_visitors ?? 0),
+    ...freshness([own]),
   };
 }
 

@@ -171,13 +171,17 @@ Query routes require `Authorization: Bearer <token>` and `?tenant_id=`.
 Positive numeric values between supported buckets round up to the next bucket;
 invalid values use the documented default. This deliberately bounds query-cache
 cardinality. Query routes are also limited per Cloudflare location: scoped
-tokens get 60 requests/minute each (counted per token and per tenant-and-token
-pair), while the shared admin token has its own higher 240 requests/minute
-namespace so one dashboard token serving every tenant is not throttled
-globally. Failed authentication attempts share a 60 requests/minute per-IP
-bucket in the same namespace. They fail closed outside local development when
+every tenant-and-token pair gets 60 requests/minute, the shared admin token
+included. A token's own total is then 60 requests/minute for a scoped token and
+6000 for the admin token, which serves every tenant, so that one is only a
+runaway guard. The tenant quota is charged first: a request it refuses never
+uses up the shared total. Failed authentication attempts share a 60
+requests/minute per-IP bucket in the scoped namespace. They fail closed outside local development when
 the binding is unavailable. Each upstream Analytics Engine SQL call is capped at
 10 seconds, so `/api/sections` degrades section-by-section instead of stalling.
+
+`/api/realtime` answers `{ currentVisitors }` from one statement over every
+academy, shared for 60 seconds, and returns the caller's own number only.
 
 `/api/overview`, `/api/sections` and `/api/realtime` carry `asOf` (when the oldest
 read behind the answer happened) and `stale` (a last good answer stands in for a
@@ -240,7 +244,7 @@ Tenant resolution priority on collect:
 | `COLLECT_RATE_LIMIT`     | Rate Limit       | Public collect quota per client IP           |
 | `SITE_COLLECT_RATE_LIMIT` | Rate Limit      | Site and origin quota before KV lookup       |
 | `QUERY_RATE_LIMIT`       | Rate Limit       | Authenticated reads per tenant/token subject |
-| `QUERY_RATE_LIMIT_ADMIN` | Rate Limit       | Higher read quota for the shared admin token |
+| `QUERY_RATE_LIMIT_ADMIN` | Rate Limit       | Runaway guard on the admin token's total     |
 
 ## Environment
 

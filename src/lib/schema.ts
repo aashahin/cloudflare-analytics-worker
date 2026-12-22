@@ -35,7 +35,6 @@ export interface OverviewStats {
   uniqueVisitors: number;
   /** Average time-on-page in seconds, derived from beacon (double2) events. */
   avgTimeOnPage: number;
-  topPages: PageStat[];
 }
 
 export interface PageStat {
@@ -73,7 +72,6 @@ export interface EventStat {
 
 export interface RealtimeStat {
   currentVisitors: number;
-  topPages: Array<{ pagePath: string; visitors: number }>;
 }
 
 // ─── Analytics SQL Result ────────────────────────────────────────────────────

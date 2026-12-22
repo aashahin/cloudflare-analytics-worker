@@ -26,15 +26,16 @@ export interface Env {
   SITE_COLLECT_RATE_LIMIT: RateLimit;
 
   /**
-   * Per-location query quota keyed by tenant and a hash of the bearer token.
-   * Also carries the `unauth:{ip}` bucket that throttles failed auth attempts.
+   * Per-location query quota keyed by tenant and a hash of the bearer token,
+   * for admin and scoped tokens alike. Also carries a scoped token's own total
+   * and the `unauth:{ip}` bucket that throttles failed auth attempts.
    */
   QUERY_RATE_LIMIT: RateLimit;
 
   /**
-   * Higher query ceiling for the shared admin token so one dashboard token
-   * serving every tenant is not capped by the scoped-token limit. Falls back to
-   * QUERY_RATE_LIMIT when the binding is absent.
+   * The admin token's total across every tenant: a runaway guard, far above what
+   * one academy's own quota lets through. Falls back to QUERY_RATE_LIMIT when
+   * the binding is absent.
    */
   QUERY_RATE_LIMIT_ADMIN?: RateLimit;
 
