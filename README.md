@@ -178,7 +178,8 @@ runaway guard. The tenant quota is charged first: a request it refuses never
 uses up the shared total. Failed authentication attempts share a 60
 requests/minute per-IP bucket in the scoped namespace. They fail closed outside local development when
 the binding is unavailable. Each upstream Analytics Engine SQL call is capped at
-10 seconds, so `/api/sections` degrades section-by-section instead of stalling.
+7 seconds, under the 10 the platform waits, so `/api/sections` degrades
+section-by-section instead of stalling.
 
 `/api/realtime` answers `{ currentVisitors }` from one statement over every
 academy, shared for 60 seconds, and returns the caller's own number only.

@@ -113,8 +113,11 @@ const LAST_GOOD_SECONDS = 60 * 60;
 const REALTIME_LAST_GOOD_SECONDS = 5 * 60;
 /** Rows the fleet's "online now" count may return; an answer this long may have been cut off. */
 const ONLINE_FLEET_LIMIT = 10_000;
-/** Hard ceiling per query: keeps a stalled query from chaining waits. */
-const SQL_TIMEOUT_MS = 10_000;
+/**
+ * Hard ceiling per query: keeps a stalled query from chaining waits. It stays clearly under the 10 s the platform
+ * gives this Worker (`ANALYTICS_TIMEOUT_MS`), so a hung source is still remembered and answered as a refusal.
+ */
+const SQL_TIMEOUT_MS = 7_000;
 
 /** A statement's answer and the moment (epoch ms) it was read. */
 interface CachedAnswer {
@@ -138,15 +141,15 @@ const queryL1 = new Map<string, CachedAnswer>();
 /**
  * Concurrent callers of one query share one upstream call by lease, never by
  * awaiting the promise of the request that started it (`isolate-lease.ts`).
- * A typical query answers well inside the follower wait. A leader silent past
- * it is most likely a request that was canceled (a dashboard closed mid-load),
- * which costs the next viewer this wait, not a stranded dashboard; a live query
- * slower than it (up to `SQL_TIMEOUT_MS`) gets at most one more call per
- * wait. A lease outlives the longest live call (cache read, then the query).
+ * The follower wait is just past the longest live query, so a live leader is
+ * never superseded and a hung source costs one call. A leader silent past it is
+ * most likely a request that was canceled (a dashboard closed mid-load), which
+ * costs the next viewer this wait, not a stranded dashboard. A lease outlives
+ * the longest live call (cache read, then the query).
  */
 const queryFlights = new IsolateLeaseCoalescer<Outcome>({
   leaseTtlMs: 2 * SQL_TIMEOUT_MS,
-  followerWaitMs: 3_000,
+  followerWaitMs: SQL_TIMEOUT_MS + 500,
   maxKeys: QUERY_INFLIGHT_MAX,
 });
 

@@ -284,7 +284,7 @@ opened again within 60 seconds costs none.
 
 A query is never tried twice inside one request.
 
-- **Temporary** (the binding marks the error `retryable`, or the query runs past 10 s): the statement is not asked again for 15 s, then 30, 60 and 120 s on consecutive failures, starting over after a success. The block is remembered in the isolate and in the colo cache. Five temporary failures with no success within 60 s stop every query of the isolate for 30 s. Meanwhile the last answer the statement gave stands in, with its own age and `stale: true`, for up to one hour (five minutes for the online-now count); it is never cached as a fresh answer. With none, the route answers `503` with `Retry-After`.
+- **Temporary** (the binding marks the error `retryable`, or the query runs past 7 s): the statement is not asked again for 15 s, then 30, 60 and 120 s on consecutive failures, starting over after a success. The block is remembered in the isolate and in the colo cache. Five temporary failures with no success within 60 s stop every query of the isolate for 30 s. Meanwhile the last answer the statement gave stands in, with its own age and `stale: true`, for up to one hour (five minutes for the online-now count); it is never cached as a fresh answer. With none, the route answers `503` with `Retry-After`.
 - **Permanent** (anything else): never answered by an older read, not asked again for 60 s, `502`.
 
 The first failure of an episode writes one `analytics-read-failed` row (`temporary` or `permanent`) to the `TENANT_ANALYTICS` dataset for the alert check of `manhali-async` (docs/cloudflare/alerts.md in the platform repository). A temporary episode ends with the next successful query; a permanent one after ten minutes without a permanent failure.
