@@ -359,6 +359,7 @@ function logApiError(pathname: string, error: unknown): void {
         upstream: "analytics_engine_sql_api",
         upstreamStatus: error.status,
         upstreamRayId: error.rayId,
+        retryAfterSeconds: error.retryAfterSeconds,
       }),
     );
     return;

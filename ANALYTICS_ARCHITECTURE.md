@@ -253,6 +253,8 @@ The worker returns `204 No Content` for successful collect requests.
 
 Overview, realtime, and sections results are cached 60s (bounded isolate Map L1 + Workers Cache API) so dashboard polls do not re-bill Analytics Engine SQL. `/api/sections` still needs five exact grouped queries: Analytics Engine does not support `UNION`/`JOIN`, and combining the dimensions into one bounded result would silently truncate or approximate per-section counts. The longer shared cache, canonical parameter buckets, in-flight coalescing, and query quota bound that unavoidable fan-out.
 
+When the SQL API refuses (429), fails (5xx) or times out, the last answer it gave for the same statement stands in: up to one hour for period figures, five minutes for the online-now count. Each use logs `analytics_last_good_served`. A failed query is tried again at most once, after `Retry-After` (at most 2 s); other 4xx answers are never hidden.
+
 Visitor counts returned as `uniqueVisitors` are unique daily visitors. The underlying visitor hash intentionally rotates every UTC day, so these values should not be interpreted as a cross-day person count.
 
 The query layer validates `tenantId` before embedding it into SQL and escapes single quotes because Analytics Engine SQL is not parameterized.

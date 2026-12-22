@@ -31,12 +31,20 @@ const SAFE_ANALYTICS_DATASET = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export class AnalyticsEngineQueryError extends Error {
   readonly status: number;
   readonly rayId: string | null;
+  /** How long the SQL API asked callers to wait, in seconds, when it said so. */
+  readonly retryAfterSeconds: number | null;
 
-  constructor(status: number, rayId: string | null, reason?: string) {
+  constructor(
+    status: number,
+    rayId: string | null,
+    reason?: string,
+    retryAfterSeconds: number | null = null,
+  ) {
     super(reason ?? `Analytics Engine query failed with HTTP ${status}`);
     this.name = "AnalyticsEngineQueryError";
     this.status = status;
     this.rayId = rayId;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
@@ -151,7 +159,11 @@ async function cacheApiGet<T>(key: string): Promise<T | undefined> {
   }
 }
 
-async function cacheApiPut(key: string, value: unknown): Promise<void> {
+async function cacheApiPut(
+  key: string,
+  value: unknown,
+  maxAgeSeconds: number = QUERY_CACHE_TTL_SECONDS,
+): Promise<void> {
   try {
     const handle = queryCacheHandle();
     if (!handle) return;
@@ -161,7 +173,7 @@ async function cacheApiPut(key: string, value: unknown): Promise<void> {
       new Response(JSON.stringify(value), {
         headers: {
           "content-type": "application/json",
-          "cache-control": `max-age=${QUERY_CACHE_TTL_SECONDS}`,
+          "cache-control": `max-age=${maxAgeSeconds}`,
         },
       }),
     );
@@ -254,47 +266,117 @@ async function fetchAnalyticsEngine(
     throw new AnalyticsEngineQueryError(
       response.status,
       response.headers.get("cf-ray"),
+      undefined,
+      parseRetryAfter(response.headers.get("retry-after")),
     );
   }
 
   return response.json() as Promise<AnalyticsEngineResponse>;
 }
 
+/** `Retry-After` as whole seconds; the HTTP-date form and junk are ignored. */
+function parseRetryAfter(header: string | null): number | null {
+  const value = header?.trim() ?? "";
+  return /^\d{1,6}$/.test(value) ? Number(value) : null;
+}
+
+/** How long a period figure may stand in for a refused query. */
+const LAST_GOOD_SECONDS = 60 * 60;
+/** The "online now" count goes out of date fast, so its stand-in is short. */
+const REALTIME_LAST_GOOD_SECONDS = 5 * 60;
+
+/**
+ * One SQL read, cached for {@link QUERY_CACHE_TTL_SECONDS}. When the SQL API
+ * refuses, fails or times out, the last answer it gave for the same statement
+ * is served for up to `lastGoodSeconds` (and logged), so a rate-limited minute
+ * does not blank a dashboard. With no recent answer the failure is thrown: it
+ * is never turned into an empty result.
+ */
 async function queryAnalyticsEngine(
   env: Env,
   sql: string,
+  lastGoodSeconds: number = LAST_GOOD_SECONDS,
 ): Promise<AnalyticsEngineResponse> {
-  return withCachedResult(`sql:${sql}`, () => fetchAnalyticsEngine(env, sql));
+  return withCachedResult(`sql:${sql}`, async () => {
+    const lastGoodKey = `last-good-${await hashCacheKey(sql)}`;
+    try {
+      const fresh = await fetchAnalyticsEngine(env, sql);
+      await cacheApiPut(lastGoodKey, fresh, lastGoodSeconds);
+      return fresh;
+    } catch (error) {
+      if (!isTemporary(error)) throw error;
+      const lastGood =
+        await cacheApiGet<AnalyticsEngineResponse>(lastGoodKey);
+      if (lastGood === undefined) throw error;
+      console.warn(
+        JSON.stringify({
+          event: "analytics_last_good_served",
+          upstream: "analytics_engine_sql_api",
+          upstreamStatus: error.status,
+          upstreamRayId: error.rayId,
+          retryAfterSeconds: error.retryAfterSeconds,
+        }),
+      );
+      return lastGood;
+    }
+  });
 }
 
 type Settled<L extends readonly (() => Promise<unknown>)[]> = {
   -readonly [K in keyof L]: PromiseSettledResult<Awaited<ReturnType<L[K]>>>;
 };
 
-/**
- * A status that can clear on its own: the SQL API's rate limit (429) or a
- * server-side failure. A timeout (status 0) and other 4xx answers are final,
- * since a second attempt would wait as long again or fail the same way.
- */
-function isTransient(reason: unknown): boolean {
+/** A failure that can clear on its own: a rate limit (429), a server-side failure or a timeout (status 0). */
+function isTemporary(reason: unknown): reason is AnalyticsEngineQueryError {
   return (
     reason instanceof AnalyticsEngineQueryError &&
-    (reason.status === 429 || reason.status >= 500)
+    (reason.status === 0 || reason.status === 429 || reason.status >= 500)
   );
 }
 
+/** The pause before a second attempt, and the longest one a request may wait. */
+const RETRY_DELAY_MS = 500;
+const RETRY_DELAY_MAX_MS = 2_000;
+
 /**
- * Run independent queries together. A query that failed transiently is re-run
- * once, alone, after the burst has settled, so a cold burst costs latency and
- * never data. Any other failure is reported as is.
+ * How long to wait before trying a failed query again, or null when a second
+ * attempt cannot help this request: a timeout would wait as long again, other
+ * 4xx answers fail the same way, and a rate limit that asks for a longer pause
+ * than a request may take would only be refused again.
+ */
+function retryDelayMs(reason: unknown): number | null {
+  if (!isTemporary(reason) || reason.status === 0) return null;
+  const asked = (reason.retryAfterSeconds ?? 0) * 1_000;
+  return asked > RETRY_DELAY_MAX_MS ? null : Math.max(asked, RETRY_DELAY_MS);
+}
+
+/**
+ * Run independent queries together. After one pause, the queries that failed
+ * transiently are re-run once, one at a time, so a cold burst costs latency and
+ * never data. The first of them that is rate limited again ends the re-runs:
+ * the limit is shared, so the rest would only add to it.
  */
 async function settleIndependent<
   const L extends readonly (() => Promise<unknown>)[],
 >(loads: L): Promise<Settled<L>> {
   const results = await Promise.allSettled(loads.map((load) => load()));
-  for (const [index, result] of results.entries()) {
-    if (result.status === "rejected" && isTransient(result.reason)) {
-      results[index] = (await Promise.allSettled([loads[index]!()]))[0]!;
+  const delays = results.map((result) =>
+    result.status === "rejected" ? retryDelayMs(result.reason) : null,
+  );
+  const pauseMs = Math.max(0, ...delays.map((delay) => delay ?? 0));
+  if (pauseMs > 0) {
+    await new Promise<void>((resolve) => setTimeout(resolve, pauseMs));
+    for (const [index, delay] of delays.entries()) {
+      if (delay === null) continue;
+      const again = (await Promise.allSettled([loads[index]!()]))[0]!;
+      results[index] = again;
+      if (
+        again.status === "rejected" &&
+        again.reason instanceof AnalyticsEngineQueryError &&
+        again.reason.status === 429
+      ) {
+        break;
+      }
     }
   }
   // The array holds one result per load, in order; TS cannot see that.
@@ -344,7 +426,10 @@ export async function getOverview(
       AND timestamp >= NOW() - INTERVAL '${days}' DAY
   `;
 
-      const overviewResult = await queryAnalyticsEngine(env, sql);
+      const [settled] = await settleIndependent([
+        () => queryAnalyticsEngine(env, sql),
+      ]);
+      const overviewResult = valueOf(settled);
       const overview = overviewResult.data[0];
       const avgTime = Number(overview?.avg_time_on_page ?? 0);
 
@@ -543,8 +628,8 @@ export async function getRealtime(
     // Same two-query contract; the queries are independent, so they run
     // together (see settleIndependent for the overload fallback).
     const [totalSettled, pagesSettled] = await settleIndependent([
-      () => queryAnalyticsEngine(env, totalSql),
-      () => queryAnalyticsEngine(env, pagesSql),
+      () => queryAnalyticsEngine(env, totalSql, REALTIME_LAST_GOOD_SECONDS),
+      () => queryAnalyticsEngine(env, pagesSql, REALTIME_LAST_GOOD_SECONDS),
     ]);
     const totalResult = valueOf(totalSettled);
     const pagesResult = valueOf(pagesSettled);
@@ -681,6 +766,7 @@ function logSectionFailure(
         upstream: "analytics_engine_sql_api",
         upstreamStatus: reason.status,
         upstreamRayId: reason.rayId,
+        retryAfterSeconds: reason.retryAfterSeconds,
       }),
     );
   } else {

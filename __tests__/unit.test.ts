@@ -2,7 +2,7 @@
 // Tests for pure utility functions: bot filtering, fingerprinting, SQL escaping,
 // rate limiting logic, input validation, device parsing, and referrer cleaning.
 
-import { describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import worker, {
   canonicalQueryBucket,
   QUERY_DAY_BUCKETS,
@@ -19,7 +19,13 @@ import {
 } from "../src/lib/auth.ts";
 import { isBot } from "../src/lib/bot-filter.ts";
 import { generateVisitorHash } from "../src/lib/fingerprint.ts";
-import { clearAnalyticsQueryCache, escapeSql, getOverview } from "../src/lib/query.ts";
+import {
+  clearAnalyticsQueryCache,
+  escapeSql,
+  getDashboardSections,
+  getOverview,
+  getRealtime,
+} from "../src/lib/query.ts";
 import {
   clearDomainCacheForTests,
   getDomainCacheSizesForTests,
@@ -639,6 +645,123 @@ describe("query single-flight", () => {
     } finally {
       globalThis.fetch = originalFetch;
       clearAnalyticsQueryCache();
+    }
+  });
+});
+
+describe("a refused Analytics Engine query", () => {
+  const answer = (views: number) =>
+    new Response(JSON.stringify({ data: [{ total_views: views, current_visitors: views }] }), {
+      headers: { "content-type": "application/json" },
+    });
+  const refused = (retryAfter?: string) =>
+    new Response("", {
+      status: 429,
+      headers: retryAfter === undefined ? {} : { "retry-after": retryAfter },
+    });
+  const originalFetch = globalThis.fetch;
+  const originalWarn = console.warn;
+  const originalCaches = Object.getOwnPropertyDescriptor(globalThis, "caches");
+  let stored: Map<string, { body: string; maxAge: number }>;
+  let warnings: string[];
+
+  /** Lets `seconds` pass for the colo cache and drops the isolate's own copies. */
+  const passTime = (seconds: number) => {
+    for (const [key, entry] of stored) if (entry.maxAge <= seconds) stored.delete(key);
+    clearAnalyticsQueryCache();
+  };
+
+  beforeEach(() => {
+    stored = new Map();
+    warnings = [];
+    console.warn = (...args: unknown[]) => void warnings.push(args.join(" "));
+    const cache = {
+      match: async (request: Request) => {
+        const hit = stored.get(request.url);
+        return hit === undefined ? undefined : new Response(hit.body);
+      },
+      put: async (request: Request, response: Response) => {
+        const maxAge = Number(/max-age=(\d+)/.exec(response.headers.get("cache-control") ?? "")?.[1]);
+        stored.set(request.url, { body: await response.text(), maxAge });
+      },
+    };
+    Object.defineProperty(globalThis, "caches", { configurable: true, value: { open: async () => cache } });
+    clearAnalyticsQueryCache();
+  });
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    console.warn = originalWarn;
+    if (originalCaches === undefined) Reflect.deleteProperty(globalThis, "caches");
+    else Object.defineProperty(globalThis, "caches", originalCaches);
+    clearAnalyticsQueryCache();
+  });
+
+  it("serves the last answer for up to an hour and says so in the log, then fails", async () => {
+    const env = createMockEnv([]);
+    globalThis.fetch = (async () => answer(7)) as unknown as typeof fetch;
+    expect((await getOverview(env, "tenant_1", 30)).totalViews).toBe(7);
+
+    globalThis.fetch = (async () => refused("120")) as unknown as typeof fetch;
+    passTime(60);
+    expect((await getOverview(env, "tenant_1", 30)).totalViews).toBe(7);
+    expect(JSON.parse(warnings[0]!)).toMatchObject({
+      event: "analytics_last_good_served",
+      upstreamStatus: 429,
+      retryAfterSeconds: 120,
+    });
+    // Another academy never sees it.
+    await expect(getOverview(env, "tenant_2", 30)).rejects.toThrow("HTTP 429");
+
+    passTime(60 * 60);
+    await expect(getOverview(env, "tenant_1", 30)).rejects.toThrow("HTTP 429");
+  });
+
+  it("keeps the online-now count for five minutes only", async () => {
+    const env = createMockEnv([]);
+    globalThis.fetch = (async () => answer(3)) as unknown as typeof fetch;
+    expect((await getRealtime(env, "tenant_1")).currentVisitors).toBe(3);
+
+    globalThis.fetch = (async () => refused("120")) as unknown as typeof fetch;
+    passTime(60);
+    expect((await getRealtime(env, "tenant_1")).currentVisitors).toBe(3);
+    passTime(5 * 60);
+    await expect(getRealtime(env, "tenant_1")).rejects.toThrow("HTTP 429");
+  });
+
+  it("does not hide a rejected credential behind the last answer", async () => {
+    const env = createMockEnv([]);
+    globalThis.fetch = (async () => answer(7)) as unknown as typeof fetch;
+    await getOverview(env, "tenant_1", 30);
+    globalThis.fetch = (async () => new Response("", { status: 403 })) as unknown as typeof fetch;
+    passTime(60);
+    await expect(getOverview(env, "tenant_1", 30)).rejects.toThrow("HTTP 403");
+  });
+
+  it("waits the asked second once and recovers", async () => {
+    let calls = 0;
+    globalThis.fetch = (async () => (++calls === 1 ? refused("1") : answer(7))) as unknown as typeof fetch;
+    const started = performance.now();
+    expect((await getOverview(createMockEnv([]), "tenant_1", 30)).totalViews).toBe(7);
+    expect(performance.now() - started).toBeGreaterThan(950);
+    expect(calls).toBe(2);
+  });
+
+  it("stops re-running the sections when the limit still holds, and never retries a long wait", async () => {
+    const originalError = console.error;
+    console.error = () => undefined;
+    try {
+      let calls = 0;
+      globalThis.fetch = (async () => (++calls, refused())) as unknown as typeof fetch;
+      const sections = await getDashboardSections(createMockEnv([]), "tenant_1", 30, 20);
+      expect(Object.values(sections.errors)).toEqual([true, true, true, true, true]);
+      expect(calls).toBe(6);
+
+      calls = 0;
+      globalThis.fetch = (async () => (++calls, refused("300"))) as unknown as typeof fetch;
+      await getDashboardSections(createMockEnv([]), "tenant_1", 30, 20);
+      expect(calls).toBe(5);
+    } finally {
+      console.error = originalError;
     }
   });
 });
