@@ -50,7 +50,7 @@ There is no D1 or other persistent application database in this worker.
 - the admin `AUTH_TOKEN`, or
 - a tenant-scoped HMAC token minted by `/api/admin/token`
 
-3. The worker executes Cloudflare Analytics Engine SQL queries.
+3. The worker queries Analytics Engine through the `ANALYTICS_SQL` binding (no API token).
 4. Query responses are returned as JSON with private CORS headers.
 
 ### Admin operations
@@ -119,9 +119,25 @@ Scoped tenant tokens are allowed on query routes and rejected on admin routes.
 | `double1` | `page_view`    | `1` for pageview events, `0` otherwise |
 | `double2` | `time_on_page` | Beacon duration in seconds             |
 
-### Why queries use `SUM(_sample_interval)`
+### Reading through the SQL binding
 
-Analytics Engine may sample high-volume datasets. `SUM(_sample_interval)` reconstructs weighted totals for views and event counts. Raw `COUNT(*)` would undercount sampled traffic.
+Reads use the `ANALYTICS_SQL` binding (`"analytics": { "binding": "ANALYTICS_SQL" }` in `wrangler.jsonc`). It has no
+local simulation, so `bun run dev` uses `--env sandbox` and queries the remote sandbox dataset. The binding can read
+every dataset in the account: `src/lib/query.ts` accepts only the dataset of the current `ENVIRONMENT`
+(`manhali_analytics` in production, `manhali_analytics_sandbox` otherwise) and refuses any other `ANALYTICS_DATASET`.
+
+The dialect differs from the old SQL API:
+
+- The source is `events.analyticsEngine."<dataset>"`.
+- `COUNT(*)`, `SUM`, `AVG`, `countIf` and `sumIf` are sample-weighted by the engine; there is no `_sample_interval`
+  column. `COUNT(DISTINCT ...)` cannot be weighted.
+- Every statement needs a lower `timestamp` bound: `NOW() - INTERVAL 'n' DAY` or an ISO literal such as
+  `'2026-11-25T00:00:00Z'`. `toDateTime()` is rejected in a time filter.
+- `ORDER BY` and `GROUP BY` name real columns (`blob1`), not the alias of a plain column. Ordering by an aggregate
+  alias works.
+
+Tenant ids are written into the statement as quoted literals, never bound `params`: the caches key on the statement
+text.
 
 ---
 
@@ -253,11 +269,11 @@ The worker returns `204 No Content` for successful collect requests.
 
 Overview, realtime, and sections results are cached 60s (bounded isolate Map L1 + Workers Cache API) so dashboard polls do not re-bill Analytics Engine SQL. `/api/sections` still needs five exact grouped queries: Analytics Engine does not support `UNION`/`JOIN`, and combining the dimensions into one bounded result would silently truncate or approximate per-section counts. The longer shared cache, canonical parameter buckets, in-flight coalescing, and query quota bound that unavoidable fan-out.
 
-When the SQL API refuses (429), fails (5xx) or times out, the last answer it gave for the same statement stands in: up to one hour for period figures, five minutes for the online-now count. Each use logs `analytics_last_good_served`. A failed query is tried again at most once, after `Retry-After` (at most 2 s); other 4xx answers are never hidden.
+When a query fails temporarily (the binding marks the error `retryable`) or runs past 10 s, the last answer it gave for the same statement stands in: up to one hour for period figures, five minutes for the online-now count. Each use logs `analytics_last_good_served`. A temporary failure is tried again once, after 500 ms; a permanent failure is never hidden.
 
 Visitor counts returned as `uniqueVisitors` are unique daily visitors. The underlying visitor hash intentionally rotates every UTC day, so these values should not be interpreted as a cross-day person count.
 
-The query layer validates `tenantId` before embedding it into SQL and escapes single quotes because Analytics Engine SQL is not parameterized.
+The query layer validates `tenantId` before embedding it into SQL as a quoted literal.
 
 ---
 
@@ -382,11 +398,12 @@ Analytics Engine retains data for 90 days, so historical queries beyond that win
 
 ### Sampling impact on unique daily visitors
 
-Weighted totals are corrected via `_sample_interval`, but `COUNT(DISTINCT blob3)` still reflects Analytics Engine's sampled dataset under very high traffic volumes. `blob3` rotates daily by design, so multi-day queries report unique daily visitors rather than cross-day identity.
+The engine weights counts and sums, but `COUNT(DISTINCT blob3)` still reflects Analytics Engine's sampled dataset under very high traffic volumes. `blob3` rotates daily by design, so multi-day queries report unique daily visitors rather than cross-day identity.
 
-### Non-parameterized SQL API
+### Literals instead of bound parameters
 
-Analytics Engine SQL cannot use bind parameters. Tenant IDs are validated and SQL-escaped before query execution.
+The SQL binding accepts `params`, but the caches key on the statement text, so every value is written into it. Tenant
+IDs are validated and quoted before query execution; quote doubling is the only escape relied on.
 
 ---
 
@@ -408,7 +425,6 @@ bun run tail
 
 # Secrets
 wrangler secret put AUTH_TOKEN
-wrangler secret put CF_API_TOKEN
 wrangler secret put FINGERPRINT_SECRET
 wrangler secret put INGEST_TOKEN
 

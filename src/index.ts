@@ -3,7 +3,7 @@
 //
 // Data flow:
 //   1. Ingestion: writeDataPoint() → Analytics Engine (90-day retention)
-//   2. Live queries: SQL API → Analytics Engine
+//   2. Live queries: ANALYTICS_SQL binding → Analytics Engine
 //   3. No D1 — Analytics Engine is the sole data store.
 
 import { WorkerEntrypoint } from "cloudflare:workers";
@@ -356,10 +356,8 @@ function logApiError(pathname: string, error: unknown): void {
     console.error(
       JSON.stringify({
         ...common,
-        upstream: "analytics_engine_sql_api",
-        upstreamStatus: error.status,
-        upstreamRayId: error.rayId,
-        retryAfterSeconds: error.retryAfterSeconds,
+        upstream: "analytics_sql_binding",
+        failure: error.failure,
       }),
     );
     return;

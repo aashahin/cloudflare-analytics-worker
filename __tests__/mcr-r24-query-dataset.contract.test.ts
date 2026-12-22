@@ -1,10 +1,9 @@
 /**
- * MCR-R24 / MCR-003 — query SQL must use the configured Analytics Engine
+ * MCR-R24 / MCR-003 — query SQL must use this environment's Analytics Engine
  * dataset. Sandbox ingest writes to `manhali_analytics_sandbox`
- * (`wrangler.jsonc` `env.sandbox`); hardcoded `FROM manhali_analytics`
- * queries a table that is not where sandbox data lives (and may not exist
- * on account 53fb41ede04e54b276ce3fd9bfd270b6), which 500s GET /api/pages
- * and /api/realtime after AUTH_TOKEN is valid.
+ * (`wrangler.jsonc` `env.sandbox`), and the SQL binding can read every dataset
+ * in the account both environments share, so a statement may name only the
+ * dataset of its `ENVIRONMENT`.
  */
 import { afterEach, describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
@@ -12,11 +11,23 @@ import { join } from "node:path";
 import type { Env } from "../src/env.ts";
 import {
   clearAnalyticsQueryCache,
+  getCustomEvents,
   getDashboardSections,
+  getDeviceBreakdown,
+  getGeoBreakdown,
   getOverview,
   getRealtime,
   getTopPages,
+  getTopReferrers,
 } from "../src/lib/query.ts";
+import {
+  fakeAnalyticsSql,
+  refusing,
+  sqlFailure,
+  type AnalyticsAnswer,
+  type AnalyticsRow,
+  type FakeAnalyticsSql,
+} from "./fake-analytics-sql.ts";
 
 const PRODUCTION_DATASET = "manhali_analytics";
 const SANDBOX_DATASET = "manhali_analytics_sandbox";
@@ -27,12 +38,11 @@ const FIRST_PARTY_COLLECT_PATTERN = "*/__manhali/analytics/collect";
 
 const wranglerPath = join(import.meta.dir, "../wrangler.jsonc");
 const querySourcePath = join(import.meta.dir, "../src/lib/query.ts");
+const packagePath = join(import.meta.dir, "../package.json");
 
-const originalFetch = globalThis.fetch;
 const originalCaches = (globalThis as { caches?: CacheStorage }).caches;
 
 afterEach(() => {
-  globalThis.fetch = originalFetch;
   if (originalCaches === undefined) {
     delete (globalThis as { caches?: CacheStorage }).caches;
   } else {
@@ -40,18 +50,6 @@ afterEach(() => {
   }
   clearAnalyticsQueryCache();
 });
-
-function emptyEngineResponse(): Response {
-  return new Response(
-    JSON.stringify({
-      data: [],
-      rows: 0,
-      rows_before_limit_at_least: 0,
-      meta: [],
-    }),
-    { status: 200, headers: { "Content-Type": "application/json" } },
-  );
-}
 
 /**
  * Holds each caller until `parties` have arrived, so a test sees concurrency
@@ -75,39 +73,20 @@ function barrier(parties: number): () => Promise<void> {
   };
 }
 
-function realtimeData(sql: string): Record<string, string>[] {
+function realtimeData(sql: string): AnalyticsRow[] {
   return sql.includes("AS current_visitors")
     ? [{ current_visitors: "3" }]
     : [{ page_path: "/courses", visitors: "2" }];
 }
 
-function engineResponse(data: Record<string, string>[]): Response {
-  return new Response(
-    JSON.stringify({
-      data,
-      rows: data.length,
-      rows_before_limit_at_least: 0,
-      meta: [],
-    }),
-    { status: 200, headers: { "content-type": "application/json" } },
-  );
+/** Binds a fake ANALYTICS_SQL to `env` and returns it. */
+function captureSql(env: Env, answer?: AnalyticsAnswer): FakeAnalyticsSql {
+  const fake = fakeAnalyticsSql(answer);
+  env.ANALYTICS_SQL = fake.binding;
+  return fake;
 }
 
-function captureSql(env: Env): { sql: string[]; restore: () => void } {
-  const sql: string[] = [];
-  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
-    sql.push(String(init?.body ?? ""));
-    return emptyEngineResponse();
-  }) as typeof fetch;
-  return {
-    sql,
-    restore: () => {
-      globalThis.fetch = originalFetch;
-    },
-  };
-}
-
-function createQueryEnv(dataset?: string): Env {
+function createQueryEnv(dataset?: string, environment = "staging"): Env {
   return {
     ANALYTICS: { writeDataPoint() {} },
     DOMAINS_KV: { get: async () => null } as KVNamespace,
@@ -127,10 +106,8 @@ function createQueryEnv(dataset?: string): Env {
       },
     },
     AUTH_TOKEN: "admin-secret",
-    CF_API_TOKEN: "cf-secret",
     FINGERPRINT_SECRET: "fingerprint-secret",
-    ACCOUNT_ID: SANDBOX_ACCOUNT_ID,
-    ENVIRONMENT: "staging",
+    ENVIRONMENT: environment,
     ALLOW_UNREGISTERED_DOMAINS: "true",
     ...(dataset !== undefined ? { ANALYTICS_DATASET: dataset } : {}),
   };
@@ -175,7 +152,18 @@ function installMemoryCaches(): void {
 }
 
 function fromClause(dataset: string): RegExp {
-  return new RegExp(`FROM\\s+${dataset}(?:\\s|$)`, "m");
+  return new RegExp(`FROM\\s+events\\.analyticsEngine\\."${dataset}"(?:\\s|$)`, "m");
+}
+
+/** Every read the Worker can make, for one academy. */
+async function runEveryQuery(env: Env, tenantId: string): Promise<void> {
+  await getOverview(env, tenantId, 7);
+  await getTopPages(env, tenantId, 7, 10);
+  await getTopReferrers(env, tenantId, 7, 10);
+  await getGeoBreakdown(env, tenantId, 7);
+  await getDeviceBreakdown(env, tenantId, 7);
+  await getCustomEvents(env, tenantId, 7, 10);
+  await getRealtime(env, tenantId);
 }
 
 describe("MCR-R24 / MCR-003 analytics query dataset", () => {
@@ -186,7 +174,6 @@ describe("MCR-R24 / MCR-003 analytics query dataset", () => {
     await getTopPages(env, "tenant_1", 7, 10);
     await getRealtime(env, "tenant_1");
 
-    captured.restore();
     expect(captured.sql.length).toBeGreaterThan(0);
     for (const sql of captured.sql) {
       expect(sql).toMatch(fromClause(SANDBOX_DATASET));
@@ -199,23 +186,17 @@ describe("MCR-R24 / MCR-003 analytics query dataset", () => {
     const together = barrier(2);
     let active = 0;
     let maxActive = 0;
-    let calls = 0;
-
-    globalThis.fetch = (async (
-      _input: RequestInfo | URL,
-      init?: RequestInit,
-    ) => {
-      calls += 1;
+    const captured = captureSql(env, async (sql) => {
       active += 1;
       maxActive = Math.max(maxActive, active);
       await together();
       active -= 1;
-      return engineResponse(realtimeData(String(init?.body ?? "")));
-    }) as typeof fetch;
+      return realtimeData(sql);
+    });
 
     const result = await getRealtime(env, "tenant_realtime_parallel");
 
-    expect(calls).toBe(2);
+    expect(captured.sql).toHaveLength(2);
     expect(maxActive).toBe(2);
     expect(result).toEqual({
       currentVisitors: 3,
@@ -223,75 +204,102 @@ describe("MCR-R24 / MCR-003 analytics query dataset", () => {
     });
   });
 
-  it.each([429, 503])(
-    "re-runs a request that failed with HTTP %d after the burst, one at a time",
-    async (status) => {
-      const env = createQueryEnv(SANDBOX_DATASET);
-      const together = barrier(2);
-      let active = 0;
-      let maxActiveRetry = 0;
-      let calls = 0;
-      let burstSettled = false;
+  it("re-runs a query that failed temporarily in the burst, one at a time", async () => {
+    const env = createQueryEnv(SANDBOX_DATASET);
+    const together = barrier(2);
+    let active = 0;
+    let maxActiveRetry = 0;
+    let burstSettled = false;
 
-      globalThis.fetch = (async (
-        _input: RequestInfo | URL,
-        init?: RequestInit,
-      ) => {
-        calls += 1;
-        active += 1;
-        const inBurst = !burstSettled;
-        if (!inBurst) maxActiveRetry = Math.max(maxActiveRetry, active);
-        const sql = String(init?.body ?? "");
-        // The first caller of the burst is turned away while both are in flight.
-        const overloaded = inBurst && sql.includes("AS current_visitors");
-        if (inBurst) await together();
-        active -= 1;
-        if (inBurst && active === 0) burstSettled = true;
-        if (overloaded) {
-          return new Response("too many concurrent analytics queries", {
-            status,
-            headers: { "cf-ray": "test-ray" },
-          });
-        }
-        return engineResponse(realtimeData(sql));
-      }) as typeof fetch;
+    const captured = captureSql(env, async (sql) => {
+      active += 1;
+      const inBurst = !burstSettled;
+      if (!inBurst) maxActiveRetry = Math.max(maxActiveRetry, active);
+      // The first caller of the burst is turned away while both are in flight.
+      const overloaded = inBurst && sql.includes("AS current_visitors");
+      if (inBurst) await together();
+      active -= 1;
+      if (inBurst && active === 0) burstSettled = true;
+      if (overloaded) throw sqlFailure(true);
+      return realtimeData(sql);
+    });
 
-      const result = await getRealtime(env, "tenant_realtime_overloaded");
+    const result = await getRealtime(env, "tenant_realtime_overloaded");
 
-      expect(calls).toBe(3);
-      expect(maxActiveRetry).toBe(1);
-      expect(result).toEqual({
-        currentVisitors: 3,
-        topPages: [{ pagePath: "/courses", visitors: 2 }],
-      });
-    },
-  );
+    expect(captured.sql).toHaveLength(3);
+    expect(maxActiveRetry).toBe(1);
+    expect(result).toEqual({
+      currentVisitors: 3,
+      topPages: [{ pagePath: "/courses", visitors: 2 }],
+    });
+  });
 
   it("does not retry a failure that cannot clear on its own", async () => {
     const env = createQueryEnv(SANDBOX_DATASET);
-    let calls = 0;
-    globalThis.fetch = (async () => {
-      calls += 1;
-      return new Response("bad query", { status: 400 });
-    }) as typeof fetch;
+    const captured = captureSql(env, refusing(false));
 
     await expect(getRealtime(env, "tenant_realtime_broken")).rejects.toThrow(
-      "HTTP 400",
+      "permanent",
     );
-    expect(calls).toBe(2);
+    expect(captured.sql).toHaveLength(2);
   });
 
   it("production default stays manhali_analytics when ANALYTICS_DATASET is unset", async () => {
-    const env = createQueryEnv();
+    const env = createQueryEnv(undefined, "production");
     const captured = captureSql(env);
 
     await getTopPages(env, "tenant_1", 7, 10);
 
-    captured.restore();
     expect(captured.sql.length).toBeGreaterThan(0);
     for (const sql of captured.sql) {
       expect(sql).toMatch(fromClause(PRODUCTION_DATASET));
       expect(sql).not.toMatch(fromClause(SANDBOX_DATASET));
+    }
+  });
+
+  it.each([
+    ["staging", PRODUCTION_DATASET],
+    ["development", PRODUCTION_DATASET],
+    ["production", SANDBOX_DATASET],
+    ["production", "manhali_audit_production"],
+    ["production", `${PRODUCTION_DATASET}" WHERE 1 = 1 --`],
+    ["qa", undefined],
+    ["constructor", undefined],
+  ] as const)("refuses %s reading %s before any query", async (environment, dataset) => {
+    const env = createQueryEnv(dataset, environment);
+    const captured = captureSql(env);
+
+    await expect(runEveryQuery(env, "tenant_1")).rejects.toThrow();
+    await expect(getDashboardSections(env, "tenant_1", 7, 10)).rejects.toThrow();
+    expect(captured.sql).toHaveLength(0);
+  });
+
+  it("local development reads the sandbox dataset", async () => {
+    const env = createQueryEnv(undefined, "development");
+    const captured = captureSql(env);
+
+    await getTopPages(env, "tenant_1", 7, 10);
+
+    expect(captured.sql[0]).toMatch(fromClause(SANDBOX_DATASET));
+    const { scripts } = JSON.parse(readFileSync(packagePath, "utf8"));
+    expect(scripts.dev).toBe("wrangler dev --env sandbox");
+  });
+
+  it("every statement stays inside the dialect and its academy", async () => {
+    const env = createQueryEnv(SANDBOX_DATASET);
+    const captured = captureSql(env);
+
+    await runEveryQuery(env, "tenant_dialect");
+
+    expect(captured.sql).toHaveLength(8);
+    for (const sql of captured.sql) {
+      expect(sql).toContain("WHERE blob1 = 'tenant_dialect'");
+      expect(sql).toMatch(/timestamp >= NOW\(\) - INTERVAL '\d+' (DAY|MINUTE)/);
+      expect(sql).not.toContain("_sample_interval");
+      expect(sql).not.toContain("toDateTime");
+      // An alias of a plain column is not found by GROUP BY or ORDER BY.
+      expect(sql).not.toMatch(/GROUP BY (?!blob)/);
+      expect(sql).not.toMatch(/ORDER BY (?!(?:views|visitors|total_events) DESC)/);
     }
   });
 
@@ -303,7 +311,7 @@ describe("MCR-R24 / MCR-003 analytics query dataset", () => {
     const sandbox = config.slice(envIdx);
 
     expect(production).toContain(`"account_id": "${PRODUCTION_ACCOUNT_ID}"`);
-    expect(production).toContain(`"ACCOUNT_ID": "${PRODUCTION_ACCOUNT_ID}"`);
+    expect(production).toContain('"analytics": { "binding": "ANALYTICS_SQL" }');
     expect(production).toContain(`"pattern": "${PRODUCTION_ROUTE}"`);
     // The storefront's collect POST reaches this Worker straight from the visitor's edge: these path routes are more
     // specific than the zones' `*/*` routes, so the beacon skips the edge layer, the gateway and the tenant proxy.
@@ -320,12 +328,12 @@ describe("MCR-R24 / MCR-003 analytics query dataset", () => {
     // the sandbox returns to its own account.
     if (SANDBOX_ACCOUNT_ID !== PRODUCTION_ACCOUNT_ID) {
       expect(production).not.toContain(`"account_id": "${SANDBOX_ACCOUNT_ID}"`);
-      expect(production).not.toContain(`"ACCOUNT_ID": "${SANDBOX_ACCOUNT_ID}"`);
     }
     expect(production).not.toContain('"ANALYTICS_DATASET": "manhali_analytics_sandbox"');
     expect(production).not.toContain('"dataset": "manhali_analytics_sandbox"');
 
     expect(sandbox).toContain(`"account_id": "${SANDBOX_ACCOUNT_ID}"`);
+    expect(sandbox).toContain('"analytics": { "binding": "ANALYTICS_SQL" }');
     expect(sandbox).toContain(
       `{ "pattern": "${FIRST_PARTY_COLLECT_PATTERN}", "zone_name": "manhali.dev" }`,
     );
@@ -365,7 +373,7 @@ describe("MCR-R24 / MCR-003 analytics query dataset", () => {
 
   it("query.ts does not hardcode FROM manhali_analytics in SQL strings", () => {
     const source = readFileSync(querySourcePath, "utf8");
-    expect(source).not.toMatch(/FROM\s+manhali_analytics\s*$/m);
+    expect(source).not.toMatch(/FROM\s+(?:events\.analyticsEngine\."?)?manhali/);
     expect(source).toMatch(/ANALYTICS_DATASET/);
   });
 
@@ -391,7 +399,6 @@ describe("MCR-R24 / MCR-003 analytics query dataset", () => {
     expect(captured.sql).toHaveLength(5);
     expect(second.errors).toEqual(first.errors);
 
-    captured.restore();
     clearAnalyticsQueryCache();
   });
 
@@ -400,13 +407,13 @@ describe("MCR-R24 / MCR-003 analytics query dataset", () => {
     const together = barrier(5);
     let active = 0;
     let maxActive = 0;
-    globalThis.fetch = (async () => {
+    captureSql(env, async () => {
       active += 1;
       maxActive = Math.max(maxActive, active);
       await together();
       active -= 1;
-      return emptyEngineResponse();
-    }) as typeof fetch;
+      return [];
+    });
 
     const sections = await getDashboardSections(env, "tenant_parallel", 7, 10);
 
@@ -415,23 +422,19 @@ describe("MCR-R24 / MCR-003 analytics query dataset", () => {
   });
 
   /** Answers every section query, failing the geo one `failures` times. */
-  function geoFailing(failures: number): { calls: () => number } {
+  function geoFailing(env: Env, failures: number): { calls: () => number } {
     let geoCalls = 0;
     let failed = 0;
-    globalThis.fetch = (async (
-      _input: RequestInfo | URL,
-      init?: RequestInit,
-    ) => {
-      const sql = String(init?.body ?? "");
+    captureSql(env, (sql) => {
       if (/\bcountry\b/i.test(sql)) {
         geoCalls += 1;
         if (failed < failures) {
           failed += 1;
-          return new Response("slow down", { status: 429 });
+          return Promise.reject(sqlFailure(true));
         }
       }
-      return emptyEngineResponse();
-    }) as typeof fetch;
+      return [];
+    });
     return { calls: () => geoCalls };
   }
 
@@ -441,7 +444,7 @@ describe("MCR-R24 / MCR-003 analytics query dataset", () => {
     const originalError = console.error;
     console.error = (line: unknown) => logged.push(String(line));
     try {
-      const geo = geoFailing(1);
+      const geo = geoFailing(env, 1);
       const sections = await getDashboardSections(env, "tenant_geo_once", 7, 10);
 
       expect(geo.calls()).toBe(2);
@@ -458,7 +461,7 @@ describe("MCR-R24 / MCR-003 analytics query dataset", () => {
     const logged: string[] = [];
     console.error = (line: unknown) => logged.push(String(line));
     try {
-      const geo = geoFailing(2);
+      const geo = geoFailing(env, 2);
       const first = await getDashboardSections(env, "tenant_geo_twice", 7, 10);
 
       expect(geo.calls()).toBe(2);
@@ -478,16 +481,31 @@ describe("MCR-R24 / MCR-003 analytics query dataset", () => {
 
     const overview = await getOverview(env, "tenant_overview", 30);
 
-    captured.restore();
     expect(captured.sql).toHaveLength(1);
     expect(captured.sql[0]).toMatch(/COUNT\(DISTINCT blob3\) AS unique_visitors/);
-    expect(captured.sql[0]).toMatch(/avg_time_on_page/);
-    expect(captured.sql[0]).toMatch(
-      /SUM\(if\(blob11 = 'beacon', double2 \* _sample_interval, 0\.0\)\)\s*\/\s*SUM\(if\(blob11 = 'beacon', _sample_interval, 0\)\)/,
-    );
-    expect(captured.sql[0]).not.toMatch(/AVG\(if\(blob11 = 'beacon'/);
+    expect(captured.sql[0]).toContain("countIf(blob11 = 'pageview') AS total_views");
+    expect(captured.sql[0]).toContain("sumIf(double2, blob11 = 'beacon') AS beacon_seconds");
+    expect(captured.sql[0]).toContain("countIf(blob11 = 'beacon') AS beacons");
+    expect(captured.sql[0]).not.toMatch(/AVG\(/);
     expect(captured.sql[0]).not.toMatch(/GROUP BY page_path/);
     expect(overview.topPages).toEqual([]);
+  });
+
+  it("reports the weighted mean time on page, and zero with no beacon", async () => {
+    const env = createQueryEnv(SANDBOX_DATASET);
+    captureSql(env, (sql) =>
+      sql.includes("'tenant_timed'")
+        ? [{ total_views: "4", unique_visitors: "2", beacon_seconds: "90", beacons: "4" }]
+        : [{ total_views: "4", unique_visitors: "2", beacon_seconds: "0", beacons: "0" }],
+    );
+
+    expect(await getOverview(env, "tenant_timed", 30)).toEqual({
+      totalViews: 4,
+      uniqueVisitors: 2,
+      avgTimeOnPage: 23,
+      topPages: [],
+    });
+    expect((await getOverview(env, "tenant_untimed", 30)).avgTimeOnPage).toBe(0);
   });
 
   it("coalesces concurrent cold queries for the same tenant window", async () => {
@@ -500,13 +518,11 @@ describe("MCR-R24 / MCR-003 analytics query dataset", () => {
     const started = new Promise<void>((resolve) => {
       markStarted = resolve;
     });
-    const sql: string[] = [];
-    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
-      sql.push(String(init?.body ?? ""));
+    const { sql } = captureSql(env, async () => {
       markStarted();
       await gate;
-      return emptyEngineResponse();
-    }) as typeof fetch;
+      return [];
+    });
 
     const first = getOverview(env, "tenant_coalesced", 7);
     const second = getOverview(env, "tenant_coalesced", 7);
@@ -533,8 +549,6 @@ describe("MCR-R24 / MCR-003 analytics query dataset", () => {
     const second = await getOverview(env, "tenant_cache", 7);
     expect(captured.sql).toHaveLength(1);
     expect(second).toEqual(first);
-
-    captured.restore();
   });
 
   it("Cache API serves a second realtime and sections after isolate L1 is cleared", async () => {
@@ -551,8 +565,6 @@ describe("MCR-R24 / MCR-003 analytics query dataset", () => {
     await getRealtime(env, "tenant_rt");
     await getDashboardSections(env, "tenant_sec", 7, 10);
     expect(captured.sql).toHaveLength(billed);
-
-    captured.restore();
   });
 
   it("recovers Cache API access after a failed caches.open", async () => {
@@ -593,9 +605,8 @@ describe("MCR-R24 / MCR-003 analytics query dataset", () => {
     clearAnalyticsQueryCache();
     await getOverview(env, "tenant_cache_retry", 7);
 
-    captured.restore();
     // The failed open is retried by the next cache operation, so the second
-    // overview is served from the Cache API instead of the SQL API.
+    // overview is served from the Cache API instead of a query.
     expect(captured.sql).toHaveLength(1);
   });
 });

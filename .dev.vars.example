@@ -7,12 +7,12 @@
 #                                       local KV yet
 ENVIRONMENT = "development"
 ALLOW_UNREGISTERED_DOMAINS = "true"
-ACCOUNT_ID = "local-dev-account"
-ANALYTICS_DATASET = "manhali_analytics"
+# Reads go through the remote ANALYTICS_SQL binding, so local work reads the
+# sandbox dataset; any other value is refused.
+ANALYTICS_DATASET = "manhali_analytics_sandbox"
 
 # Placeholder secrets so local requests are shaped like deployed ones. Never put
 # real production values in this file.
 AUTH_TOKEN = "local-dev-admin-token"
 FINGERPRINT_SECRET = "local-dev-fingerprint-secret"
-CF_API_TOKEN = "local-dev-cf-api-token"
 INGEST_TOKEN = "local-dev-ingest-token"

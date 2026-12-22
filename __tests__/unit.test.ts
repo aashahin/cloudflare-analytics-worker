@@ -3,6 +3,7 @@
 // rate limiting logic, input validation, device parsing, and referrer cleaning.
 
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { fakeAnalyticsSql, refusing, sqlFailure, type FakeAnalyticsSql } from "./fake-analytics-sql.ts";
 import worker, {
   canonicalQueryBucket,
   QUERY_DAY_BUCKETS,
@@ -25,6 +26,7 @@ import {
   getDashboardSections,
   getOverview,
   getRealtime,
+  getTopPages,
 } from "../src/lib/query.ts";
 import {
   clearDomainCacheForTests,
@@ -170,8 +172,11 @@ describe("escapeSql", () => {
     expect(escapeSql("O'Reilly")).toBe("O''Reilly");
   });
 
-  it("escapes backslashes", () => {
-    expect(escapeSql("path\\to\\file")).toBe("path\\\\to\\\\file");
+  it("removes backslashes, which are not a proven escape", () => {
+    expect(escapeSql("path\\to\\file")).toBe("pathtofile");
+    // Under a backslash escape this would close the literal early.
+    expect(escapeSql("\\' OR '1'='1")).toBe("'' OR ''1''=''1");
+    expect(escapeSql("tenant\\")).toBe("tenant");
   });
 
   it("strips null bytes and control characters", () => {
@@ -400,21 +405,12 @@ describe("query parameter buckets", () => {
 });
 
 describe("authenticated query cost guard", () => {
-  it("logs allowlisted Analytics Engine failure metadata without retaining the upstream body", async () => {
-    const originalFetch = globalThis.fetch;
+  it("logs only a classification of a failed query, never the provider's message", async () => {
     const originalConsoleError = console.error;
     const logged: unknown[][] = [];
-    globalThis.fetch = (async () =>
-      new Response(
-        `{"token":"secret-value","error":"${"x".repeat(800)}"}`,
-        {
-          status: 503,
-          headers: {
-            "content-type": "application/json",
-            "cf-ray": "test-upstream-ray",
-          },
-        },
-      )) as typeof fetch;
+    const sql = fakeAnalyticsSql(
+      refusing(true, `SELECT blob1 FROM x WHERE blob1 = 'tenant_1' secret-value ${"x".repeat(800)}`),
+    );
     console.error = (...args: unknown[]) => {
       logged.push(args);
     };
@@ -425,40 +421,29 @@ describe("authenticated query cost guard", () => {
           "https://analytics.example.com/api/realtime?tenant_id=tenant_1",
           { headers: { Authorization: "Bearer admin-secret" } },
         ),
-        createMockEnv([]),
+        createMockEnv([], { sql }),
       );
 
       expect(response.status).toBe(500);
       expect(logged).toHaveLength(1);
       expect(logged[0]).toHaveLength(1);
-      const record = JSON.parse(String(logged[0]?.[0]));
-      expect(record).toMatchObject({
+      expect(JSON.parse(String(logged[0]?.[0]))).toEqual({
         event: "analytics_api_request_failed",
         path: "/api/realtime",
         errorName: "AnalyticsEngineQueryError",
-        upstream: "analytics_engine_sql_api",
-        upstreamStatus: 503,
-        upstreamRayId: "test-upstream-ray",
+        upstream: "analytics_sql_binding",
+        failure: "temporary",
       });
-      expect(record).not.toHaveProperty("upstreamBody");
       expect(JSON.stringify(logged)).not.toContain("secret-value");
-      expect(JSON.stringify(logged)).not.toContain("cf-secret");
+      expect(JSON.stringify(logged)).not.toContain("SELECT");
     } finally {
-      globalThis.fetch = originalFetch;
       console.error = originalConsoleError;
       clearAnalyticsQueryCache();
     }
   });
 
   it("fails closed when the query limiter is missing or throws", async () => {
-    const originalFetch = globalThis.fetch;
-    let sqlCalls = 0;
-    globalThis.fetch = (async () => {
-      sqlCalls += 1;
-      return new Response(JSON.stringify({ data: [] }), {
-        headers: { "content-type": "application/json" },
-      });
-    }) as typeof fetch;
+    const sql = fakeAnalyticsSql();
     try {
       const request = () =>
         new Request(
@@ -468,33 +453,28 @@ describe("authenticated query cost guard", () => {
 
       for (const environment of ["production", "staging"] as const) {
         const missing = {
-          ...createMockEnv([]),
+          ...createMockEnv([], { sql }),
           ENVIRONMENT: environment,
           QUERY_RATE_LIMIT: undefined,
         } as unknown as Env;
         const throwing = {
           ...createMockEnv([], {
             queryRateLimit: createFakeRateLimiter({ throws: true }),
+            sql,
           }),
           ENVIRONMENT: environment,
         };
         expect((await worker.fetch(request(), missing)).status).toBe(503);
         expect((await worker.fetch(request(), throwing)).status).toBe(503);
       }
-      expect(sqlCalls).toBe(0);
+      expect(sql.sql).toHaveLength(0);
     } finally {
-      globalThis.fetch = originalFetch;
       clearAnalyticsQueryCache();
     }
   });
 
   it("returns 429 before SQL when the authenticated query quota is exhausted", async () => {
-    const originalFetch = globalThis.fetch;
-    let sqlCalls = 0;
-    globalThis.fetch = (async () => {
-      sqlCalls += 1;
-      return new Response(JSON.stringify({ data: [] }));
-    }) as typeof fetch;
+    const sql = fakeAnalyticsSql();
     const limiter = createFakeRateLimiter({ success: false });
     try {
       const response = await worker.fetch(
@@ -502,29 +482,21 @@ describe("authenticated query cost guard", () => {
           "https://analytics.example.com/api/pages?tenant_id=tenant_1&days=30",
           { headers: { Authorization: "Bearer admin-secret" } },
         ),
-        createMockEnv([], { queryRateLimit: limiter }),
+        createMockEnv([], { queryRateLimit: limiter, sql }),
       );
 
       expect(response.status).toBe(429);
       expect(limiter.keys).toHaveLength(2);
-      expect(sqlCalls).toBe(0);
+      expect(sql.sql).toHaveLength(0);
     } finally {
-      globalThis.fetch = originalFetch;
       clearAnalyticsQueryCache();
     }
   });
 
   it("collapses query permutations before Analytics Engine SQL", async () => {
-    const originalFetch = globalThis.fetch;
-    const sql: string[] = [];
-    globalThis.fetch = (async (_input, init) => {
-      sql.push(String(init?.body ?? ""));
-      return new Response(JSON.stringify({ data: [] }), {
-        headers: { "content-type": "application/json" },
-      });
-    }) as typeof fetch;
+    const sql = fakeAnalyticsSql();
     const queryLimiter = createFakeRateLimiter();
-    const env = createMockEnv([], { queryRateLimit: queryLimiter });
+    const env = createMockEnv([], { queryRateLimit: queryLimiter, sql });
     const query = (search: string, token = "admin-secret") =>
       worker.fetch(
         new Request(
@@ -536,32 +508,23 @@ describe("authenticated query cost guard", () => {
     try {
       expect((await query("days=8&attacker=a")).status).toBe(200);
       expect((await query("attacker=b&days=29", "admin-secret   ")).status).toBe(200);
-      expect(sql).toHaveLength(1);
-      expect(sql[0]).toContain("INTERVAL '30' DAY");
+      expect(sql.sql).toHaveLength(1);
+      expect(sql.sql[0]).toContain("INTERVAL '30' DAY");
       expect(queryLimiter.keys).toHaveLength(4);
       expect(new Set(queryLimiter.keys).size).toBe(2);
     } finally {
-      globalThis.fetch = originalFetch;
       clearAnalyticsQueryCache();
     }
   });
 });
 
 describe("query single-flight", () => {
-  const rows = () =>
-    new Response(JSON.stringify({ data: [{ total_views: 7 }] }), {
-      headers: { "content-type": "application/json" },
-    });
+  const rows = () => [{ total_views: 7 }];
 
   it("concurrent callers of one query share one upstream call", async () => {
-    const originalFetch = globalThis.fetch;
-    let sqlCalls = 0;
-    const gate = Promise.withResolvers<Response>();
-    globalThis.fetch = (async () => {
-      sqlCalls += 1;
-      return gate.promise;
-    }) as typeof fetch;
-    const env = createMockEnv([]);
+    const gate = Promise.withResolvers<{ total_views: number }[]>();
+    const sql = fakeAnalyticsSql(() => gate.promise);
+    const env = createMockEnv([], { sql });
     try {
       clearAnalyticsQueryCache();
       const callers = [getOverview(env, "tenant_1", 30), getOverview(env, "tenant_1", 30)];
@@ -569,49 +532,40 @@ describe("query single-flight", () => {
       gate.resolve(rows());
       const answers = await Promise.all(callers);
       expect(answers.map((stats) => stats.totalViews)).toEqual([7, 7]);
-      expect(sqlCalls).toBe(1);
+      expect(sql.sql).toHaveLength(1);
     } finally {
-      globalThis.fetch = originalFetch;
       clearAnalyticsQueryCache();
     }
   });
 
   it("never strands a caller behind a leader whose request was canceled: it queries itself after the bounded wait", async () => {
-    const originalFetch = globalThis.fetch;
-    let sqlCalls = 0;
-    // The leader's request was canceled: its upstream call never settles.
-    globalThis.fetch = (async () => {
-      sqlCalls += 1;
-      return sqlCalls === 1 ? new Promise<Response>(() => undefined) : rows();
-    }) as typeof fetch;
-    const env = createMockEnv([]);
+    // The leader's request was canceled: its query never settles.
+    const sql = fakeAnalyticsSql();
+    sql.answer = () => (sql.sql.length === 1 ? new Promise<never>(() => undefined) : rows());
+    const env = createMockEnv([], { sql });
     try {
       clearAnalyticsQueryCache();
-      void getOverview(env, "tenant_1", 30);
+      // The hang guard rejects the abandoned call later; nobody is waiting for it.
+      void getOverview(env, "tenant_1", 30).catch(() => undefined);
       await Bun.sleep(10);
-      expect(sqlCalls).toBe(1);
+      expect(sql.sql).toHaveLength(1);
       // The overview and its SQL query are coalesced at two levels, and the dead
       // leader holds both: one bounded wait (3 s) each, never an open-ended one.
       const started = performance.now();
       const stats = await getOverview(env, "tenant_1", 30);
       expect(performance.now() - started).toBeLessThan(8_000);
       expect(stats.totalViews).toBe(7);
-      expect(sqlCalls).toBe(2);
+      expect(sql.sql).toHaveLength(2);
     } finally {
-      globalThis.fetch = originalFetch;
       clearAnalyticsQueryCache();
     }
   }, 15_000);
 
   it("waiting callers do not inherit the leader's failure: they elect one new query", async () => {
-    const originalFetch = globalThis.fetch;
-    let sqlCalls = 0;
-    const gate = Promise.withResolvers<Response>();
-    globalThis.fetch = (async () => {
-      sqlCalls += 1;
-      return sqlCalls === 1 ? gate.promise : rows();
-    }) as typeof fetch;
-    const env = createMockEnv([]);
+    const gate = Promise.withResolvers<{ total_views: number }[]>();
+    const sql = fakeAnalyticsSql();
+    sql.answer = () => (sql.sql.length === 1 ? gate.promise : rows());
+    const env = createMockEnv([], { sql });
     try {
       clearAnalyticsQueryCache();
       const leader = getOverview(env, "tenant_1", 30);
@@ -621,45 +575,41 @@ describe("query single-flight", () => {
       gate.reject(new Error("request canceled"));
       await expect(leader).rejects.toThrow();
       expect((await Promise.all(followers)).map((overview) => overview.totalViews)).toEqual([7, 7]);
-      expect(sqlCalls).toBe(2);
+      expect(sql.sql).toHaveLength(2);
     } finally {
-      globalThis.fetch = originalFetch;
       clearAnalyticsQueryCache();
     }
   });
 
   it("a failed query is not kept: the next caller queries afresh", async () => {
-    const originalFetch = globalThis.fetch;
-    let sqlCalls = 0;
-    globalThis.fetch = (async () => {
-      sqlCalls += 1;
-      if (sqlCalls === 1) throw new Error("upstream down");
-      return rows();
-    }) as typeof fetch;
-    const env = createMockEnv([]);
+    const sql = fakeAnalyticsSql();
+    sql.answer = () => (sql.sql.length === 1 ? Promise.reject(new Error("upstream down")) : rows());
+    const env = createMockEnv([], { sql });
     try {
       clearAnalyticsQueryCache();
       await expect(getOverview(env, "tenant_1", 30)).rejects.toThrow();
       expect((await getOverview(env, "tenant_1", 30)).totalViews).toBe(7);
-      expect(sqlCalls).toBe(2);
+      expect(sql.sql).toHaveLength(2);
     } finally {
-      globalThis.fetch = originalFetch;
+      clearAnalyticsQueryCache();
+    }
+  });
+
+  it("fails every read, with nothing cached as empty, while the SQL binding is absent", async () => {
+    const env = { ...createMockEnv([]), ANALYTICS_SQL: undefined };
+    try {
+      clearAnalyticsQueryCache();
+      await expect(getTopPages(env, "tenant_1", 30, 20)).rejects.toThrow("ANALYTICS_SQL");
+      await expect(getTopPages(env, "tenant_1", 30, 20)).rejects.toThrow("ANALYTICS_SQL");
+    } finally {
       clearAnalyticsQueryCache();
     }
   });
 });
 
 describe("a refused Analytics Engine query", () => {
-  const answer = (views: number) =>
-    new Response(JSON.stringify({ data: [{ total_views: views, current_visitors: views }] }), {
-      headers: { "content-type": "application/json" },
-    });
-  const refused = (retryAfter?: string) =>
-    new Response("", {
-      status: 429,
-      headers: retryAfter === undefined ? {} : { "retry-after": retryAfter },
-    });
-  const originalFetch = globalThis.fetch;
+  const answer = (views: number) => () => [{ total_views: views, current_visitors: views }];
+  const refused = refusing(true);
   const originalWarn = console.warn;
   const originalCaches = Object.getOwnPropertyDescriptor(globalThis, "caches");
   let stored: Map<string, { body: string; maxAge: number }>;
@@ -689,7 +639,6 @@ describe("a refused Analytics Engine query", () => {
     clearAnalyticsQueryCache();
   });
   afterEach(() => {
-    globalThis.fetch = originalFetch;
     console.warn = originalWarn;
     if (originalCaches === undefined) Reflect.deleteProperty(globalThis, "caches");
     else Object.defineProperty(globalThis, "caches", originalCaches);
@@ -697,69 +646,86 @@ describe("a refused Analytics Engine query", () => {
   });
 
   it("serves the last answer for up to an hour and says so in the log, then fails", async () => {
-    const env = createMockEnv([]);
-    globalThis.fetch = (async () => answer(7)) as unknown as typeof fetch;
+    const sql = fakeAnalyticsSql(answer(7));
+    const env = createMockEnv([], { sql });
     expect((await getOverview(env, "tenant_1", 30)).totalViews).toBe(7);
 
-    globalThis.fetch = (async () => refused("120")) as unknown as typeof fetch;
+    sql.answer = refused;
     passTime(60);
     expect((await getOverview(env, "tenant_1", 30)).totalViews).toBe(7);
-    expect(JSON.parse(warnings[0]!)).toMatchObject({
+    expect(JSON.parse(warnings[0]!)).toEqual({
       event: "analytics_last_good_served",
-      upstreamStatus: 429,
-      retryAfterSeconds: 120,
+      upstream: "analytics_sql_binding",
+      failure: "temporary",
     });
-    // Another academy never sees it.
-    await expect(getOverview(env, "tenant_2", 30)).rejects.toThrow("HTTP 429");
 
     passTime(60 * 60);
-    await expect(getOverview(env, "tenant_1", 30)).rejects.toThrow("HTTP 429");
+    await expect(getOverview(env, "tenant_1", 30)).rejects.toThrow("temporary");
+  });
+
+  it("never shares a cached or last-good answer between two academies asking the same thing", async () => {
+    const sql = fakeAnalyticsSql((statement) => [
+      { total_views: statement.includes("'tenant_a'") ? 1 : 2 },
+    ]);
+    const env = createMockEnv([], { sql });
+    const views = async (tenantId: string) => (await getOverview(env, tenantId, 30)).totalViews;
+
+    expect([await views("tenant_a"), await views("tenant_b")]).toEqual([1, 2]);
+    expect(sql.sql).toHaveLength(2);
+    // The isolate's copy is gone, the colo entries are still fresh.
+    clearAnalyticsQueryCache();
+    expect([await views("tenant_a"), await views("tenant_b")]).toEqual([1, 2]);
+    expect(sql.sql).toHaveLength(2);
+
+    sql.answer = refused;
+    passTime(60);
+    expect([await views("tenant_a"), await views("tenant_b")]).toEqual([1, 2]);
+    // An academy with no answer of its own gets the failure, never another's figures.
+    await expect(views("tenant_c")).rejects.toThrow("temporary");
   });
 
   it("keeps the online-now count for five minutes only", async () => {
-    const env = createMockEnv([]);
-    globalThis.fetch = (async () => answer(3)) as unknown as typeof fetch;
+    const sql = fakeAnalyticsSql(answer(3));
+    const env = createMockEnv([], { sql });
     expect((await getRealtime(env, "tenant_1")).currentVisitors).toBe(3);
 
-    globalThis.fetch = (async () => refused("120")) as unknown as typeof fetch;
+    sql.answer = refused;
     passTime(60);
     expect((await getRealtime(env, "tenant_1")).currentVisitors).toBe(3);
     passTime(5 * 60);
-    await expect(getRealtime(env, "tenant_1")).rejects.toThrow("HTTP 429");
+    await expect(getRealtime(env, "tenant_1")).rejects.toThrow("temporary");
   });
 
-  it("does not hide a rejected credential behind the last answer", async () => {
-    const env = createMockEnv([]);
-    globalThis.fetch = (async () => answer(7)) as unknown as typeof fetch;
+  it("does not hide a permanent failure behind the last answer", async () => {
+    const sql = fakeAnalyticsSql(answer(7));
+    const env = createMockEnv([], { sql });
     await getOverview(env, "tenant_1", 30);
-    globalThis.fetch = (async () => new Response("", { status: 403 })) as unknown as typeof fetch;
+    sql.answer = refusing(false);
     passTime(60);
-    await expect(getOverview(env, "tenant_1", 30)).rejects.toThrow("HTTP 403");
+    await expect(getOverview(env, "tenant_1", 30)).rejects.toThrow("permanent");
   });
 
-  it("waits the asked second once and recovers", async () => {
-    let calls = 0;
-    globalThis.fetch = (async () => (++calls === 1 ? refused("1") : answer(7))) as unknown as typeof fetch;
+  it("waits once and recovers from a temporary failure", async () => {
+    const sql = fakeAnalyticsSql();
+    sql.answer = () => (sql.sql.length === 1 ? Promise.reject(sqlFailure(true)) : answer(7)());
     const started = performance.now();
-    expect((await getOverview(createMockEnv([]), "tenant_1", 30)).totalViews).toBe(7);
-    expect(performance.now() - started).toBeGreaterThan(950);
-    expect(calls).toBe(2);
+    expect((await getOverview(createMockEnv([], { sql }), "tenant_1", 30)).totalViews).toBe(7);
+    expect(performance.now() - started).toBeGreaterThan(450);
+    expect(sql.sql).toHaveLength(2);
   });
 
-  it("stops re-running the sections when the limit still holds, and never retries a long wait", async () => {
+  it("stops re-running the sections when the failure holds, and never retries a permanent one", async () => {
     const originalError = console.error;
     console.error = () => undefined;
     try {
-      let calls = 0;
-      globalThis.fetch = (async () => (++calls, refused())) as unknown as typeof fetch;
-      const sections = await getDashboardSections(createMockEnv([]), "tenant_1", 30, 20);
+      const temporary = fakeAnalyticsSql(refused);
+      const sections = await getDashboardSections(createMockEnv([], { sql: temporary }), "tenant_1", 30, 20);
       expect(Object.values(sections.errors)).toEqual([true, true, true, true, true]);
-      expect(calls).toBe(6);
+      expect(temporary.sql).toHaveLength(6);
 
-      calls = 0;
-      globalThis.fetch = (async () => (++calls, refused("300"))) as unknown as typeof fetch;
-      await getDashboardSections(createMockEnv([]), "tenant_1", 30, 20);
-      expect(calls).toBe(5);
+      const permanent = fakeAnalyticsSql(refusing(false));
+      await getDashboardSections(createMockEnv([], { sql: permanent }), "tenant_1", 30, 20);
+      expect(permanent.sql).toHaveLength(5);
     } finally {
       console.error = originalError;
     }
@@ -2013,15 +1979,14 @@ describe("authenticated API surface", () => {
     expect((await worker.fetch(request(), quotaExhausted)).status).toBe(429);
   });
 
-  it("classifies an upstream SQL timeout as an Analytics Engine query failure", async () => {
-    const originalFetch = globalThis.fetch;
+  it("classifies a query that never answers as a timeout, and does not run it again", async () => {
+    const originalSetTimeout = globalThis.setTimeout;
     const originalConsoleError = console.error;
     const logged: string[] = [];
-    globalThis.fetch = (async () => {
-      throw Object.assign(new Error("The operation was aborted"), {
-        name: "TimeoutError",
-      });
-    }) as typeof fetch;
+    const sql = fakeAnalyticsSql(() => new Promise<never>(() => undefined));
+    // Only the 10 s hang guard is shortened.
+    globalThis.setTimeout = ((handler: () => void, ms?: number) =>
+      originalSetTimeout(handler, ms === 10_000 ? 20 : ms)) as unknown as typeof setTimeout;
     console.error = (...args: unknown[]) => {
       logged.push(String(args[0]));
     };
@@ -2031,7 +1996,7 @@ describe("authenticated API surface", () => {
           "https://analytics.example.com/api/realtime?tenant_id=tenant_timeout",
           { headers: { Authorization: "Bearer admin-secret" } },
         ),
-        createMockEnv([]),
+        createMockEnv([], { sql }),
       );
 
       expect(response.status).toBe(500);
@@ -2039,11 +2004,11 @@ describe("authenticated API surface", () => {
         event: "analytics_api_request_failed",
         path: "/api/realtime",
         errorName: "AnalyticsEngineQueryError",
-        upstreamStatus: 0,
-        upstreamRayId: null,
+        failure: "timeout",
       });
+      expect(sql.sql).toHaveLength(2);
     } finally {
-      globalThis.fetch = originalFetch;
+      globalThis.setTimeout = originalSetTimeout;
       console.error = originalConsoleError;
       clearAnalyticsQueryCache();
     }
@@ -2108,6 +2073,7 @@ interface MockEnvOptions {
   siteRateLimit?: FakeRateLimiter;
   queryRateLimit?: FakeRateLimiter;
   adminQueryRateLimit?: FakeRateLimiter;
+  sql?: FakeAnalyticsSql;
 }
 
 interface FakeRateLimiter extends RateLimit {
@@ -2155,11 +2121,10 @@ function createMockEnv(
       opts.siteRateLimit ?? createFakeRateLimiter(),
     QUERY_RATE_LIMIT: opts.queryRateLimit ?? createFakeRateLimiter(),
     QUERY_RATE_LIMIT_ADMIN: opts.adminQueryRateLimit,
+    ANALYTICS_SQL: (opts.sql ?? fakeAnalyticsSql()).binding,
     AUTH_TOKEN: "admin-secret",
-    CF_API_TOKEN: "cf-secret",
     FINGERPRINT_SECRET: "fingerprint-secret",
     INGEST_TOKEN: "ingest-secret",
-    ACCOUNT_ID: "account",
     ENVIRONMENT: "production",
     ALLOW_UNREGISTERED_DOMAINS: opts.allowUnregistered ?? "false",
   };

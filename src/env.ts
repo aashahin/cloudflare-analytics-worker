@@ -5,6 +5,9 @@ export interface Env {
   // Analytics Engine dataset (defined in wrangler.jsonc)
   ANALYTICS: AnalyticsEngineDataset;
 
+  /** Analytics SQL reads (`analytics` in wrangler.jsonc). Every read fails while it is absent. */
+  ANALYTICS_SQL?: AnalyticsSQLBinding;
+
   // KV namespace for domain allowlist
   DOMAINS_KV: KVNamespace;
 
@@ -36,7 +39,8 @@ export interface Env {
   AUTH_TOKEN: string;
   /** Temporary overlap while existing callers switch to AUTH_TOKEN. Remove after cutover. */
   AUTH_TOKEN_PREVIOUS?: string;
-  CF_API_TOKEN: string;
+  /** Unused since reads moved to ANALYTICS_SQL; kept so a previous version can still be rolled back to. */
+  CF_API_TOKEN?: string;
   /** Required: salt for the visitor hash. Ingest fails closed while it is unset. */
   FINGERPRINT_SECRET: string;
 
@@ -44,9 +48,8 @@ export interface Env {
   INGEST_TOKEN?: string;
 
   // Vars
-  ACCOUNT_ID: string;
   ENVIRONMENT: string;
-  /** Analytics Engine SQL table/dataset. Production: manhali_analytics. */
+  /** Analytics Engine dataset to read; only the one of ENVIRONMENT is accepted. */
   ANALYTICS_DATASET?: string;
 
   // Allow collect from sites with no registered domains (set to "true" for setup grace period)

@@ -11,7 +11,7 @@ Browser ── GET /tracker.js?sid=... ─────────────�
 Browser ── POST /api/collect ── writeDataPoint ─→ Analytics Engine
 Backend ── POST /api/collect (Bearer + tid) ────→ Analytics Worker
 
-Dashboard ── GET /api/* (admin/scoped token) ───→ Worker ── SQL API ──→ Analytics Engine
+Dashboard ── GET /api/* (admin/scoped token) ───→ Worker ── ANALYTICS_SQL ──→ Analytics Engine
 Admin ── /api/admin/domains , /api/admin/token ─→ Worker ── KV / HMAC ─→ DOMAINS_KV
 ```
 
@@ -54,7 +54,7 @@ wrangler kv namespace create DOMAINS_KV
 
 ### 2. Update `wrangler.jsonc`
 
-Set the KV namespace ID and your Cloudflare account ID.
+Set the KV namespace ID. `"analytics": { "binding": "ANALYTICS_SQL" }` is the SQL read binding.
 
 ```jsonc
 "kv_namespaces": [
@@ -62,8 +62,7 @@ Set the KV namespace ID and your Cloudflare account ID.
 ],
 
 "vars": {
-  "ACCOUNT_ID": "your-account-id",
-  "ENVIRONMENT": "production"
+  "ENVIRONMENT": "production" // selects the only dataset the SQL binding may read
 }
 ```
 
@@ -79,7 +78,6 @@ Optional runtime vars:
 
 ```bash
 wrangler secret put AUTH_TOKEN           # admin API token + signing secret for scoped tokens
-wrangler secret put CF_API_TOKEN         # Cloudflare API token for Analytics Engine SQL queries
 wrangler secret put FINGERPRINT_SECRET   # dedicated visitor-hash secret
 wrangler secret put INGEST_TOKEN         # optional dedicated token for server-to-server ingestion
 ```
@@ -228,6 +226,7 @@ Tenant resolution priority on collect:
 | Binding                  | Type             | Purpose                                      |
 | ------------------------ | ---------------- | -------------------------------------------- |
 | `ANALYTICS`              | Analytics Engine | Event storage via `writeDataPoint()`         |
+| `ANALYTICS_SQL`          | Analytics SQL    | Dashboard reads, without an API token        |
 | `DOMAINS_KV`             | KV               | Per-tenant domain allowlist                  |
 | `COLLECT_RATE_LIMIT`     | Rate Limit       | Public collect quota per client IP           |
 | `SITE_COLLECT_RATE_LIMIT` | Rate Limit      | Site and origin quota before KV lookup       |
@@ -239,9 +238,8 @@ Tenant resolution priority on collect:
 | Variable                     | Source | Purpose                                                      |
 | ---------------------------- | ------ | ------------------------------------------------------------ |
 | `AUTH_TOKEN`                 | Secret | Admin API token and scoped-token signing secret              |
-| `CF_API_TOKEN`               | Secret | Cloudflare API token for Analytics Engine SQL queries        |
+| `CF_API_TOKEN`               | Secret | Unused. Kept until no version that needs it can be rolled back to |
 | `FINGERPRINT_SECRET`         | Secret | Required salt for visitor hashing (ingest fails closed while unset) |
 | `INGEST_TOKEN`               | Secret | Optional separate token for server-to-server ingestion       |
-| `ACCOUNT_ID`                 | Var    | Cloudflare account ID                                        |
 | `ENVIRONMENT`                | Var    | `development`, `staging`, or `production`                     |
 | `ALLOW_UNREGISTERED_DOMAINS` | Var    | Optional `"true"` grace period for unregistered site domains |

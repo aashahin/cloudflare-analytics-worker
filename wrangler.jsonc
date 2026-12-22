@@ -55,6 +55,9 @@
   "analytics_engine_datasets": [
     { "binding": "ANALYTICS", "dataset": "manhali_analytics" }
   ],
+  // SQL reads of the same data, without an API token. The binding can read every dataset in the account, so
+  // src/lib/query.ts names only this environment's dataset. It always queries the remote service.
+  "analytics": { "binding": "ANALYTICS_SQL" },
   // ─── KV Namespace (Domain allowlist) ─────────────────────────────────────────
   "kv_namespaces": [
     { "binding": "DOMAINS_KV", "id": "e2809ede5e784984b34d6c85a16465bd" }
@@ -62,11 +65,10 @@
   // ─── Environment variables ──────────────────────────────────────────────────
   // Secrets (set via `wrangler secret put`):
   //   AUTH_TOKEN          — Bearer token for authenticated API access (required)
-  //   CF_API_TOKEN        — Cloudflare API token for Analytics Engine SQL queries
+  //   CF_API_TOKEN        — unused; kept until no version that needs it can be rolled back to
   //   FINGERPRINT_SECRET  — Salt for visitor hash (required; separate from AUTH_TOKEN)
   "vars": {
     "ENVIRONMENT": "production",
-    "ACCOUNT_ID": "53fb41ede04e54b276ce3fd9bfd270b6",
     "ALLOW_UNREGISTERED_DOMAINS": "false",
     "ANALYTICS_DATASET": "manhali_analytics"
   },
@@ -96,12 +98,12 @@
       "analytics_engine_datasets": [
         { "binding": "ANALYTICS", "dataset": "manhali_analytics_sandbox" }
       ],
+      "analytics": { "binding": "ANALYTICS_SQL" },
       "kv_namespaces": [
         { "binding": "DOMAINS_KV", "id": "b42f911b69c748aa84dc0408afda515a" }
       ],
       "vars": {
         "ENVIRONMENT": "staging",
-        "ACCOUNT_ID": "53fb41ede04e54b276ce3fd9bfd270b6",
         "ALLOW_UNREGISTERED_DOMAINS": "true",
         "ANALYTICS_DATASET": "manhali_analytics_sandbox"
       },

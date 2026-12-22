@@ -7,10 +7,10 @@ the active and previous authentication tokens during overlap. Scoped tokens
 retain their tenant restriction. Remove the previous binding only after all
 callers and the VPS recovery path use the active key.
 
-Keep production secret values in ignored, mode-0600 dotenv or JSON files. An
-Analytics SQL API credential is a provider-issued Account Analytics Read token
-restricted to the production account, not a randomly generated shared secret.
-`CF_API_TOKEN`, `AUTH_TOKEN`, and `FINGERPRINT_SECRET` serve separate purposes.
+Keep production secret values in ignored, mode-0600 dotenv or JSON files. SQL
+reads use the `ANALYTICS_SQL` binding and need no token; `CF_API_TOKEN` is read by
+no code and stays only so an earlier version can be rolled back to.
+`AUTH_TOKEN` and `FINGERPRINT_SECRET` serve separate purposes.
 `FINGERPRINT_SECRET` is required and enforced: collect fails closed while it is
 unset. Rotating it also restarts daily visitor continuity, because hashes for the
 current UTC day change (unique-visitor counts can dip or double-count until the

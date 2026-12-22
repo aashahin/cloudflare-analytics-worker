@@ -70,11 +70,9 @@ export interface RealtimeStat {
   topPages: Array<{ pagePath: string; visitors: number }>;
 }
 
-// ─── Analytics Engine SQL API Response ───────────────────────────────────────
+// ─── Analytics SQL Result ────────────────────────────────────────────────────
 
 export interface AnalyticsEngineResponse {
   data: Record<string, string | number>[];
   rows: number;
-  rows_before_limit_at_least: number;
-  meta: Array<{ name: string; type: string }>;
 }

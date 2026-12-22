@@ -1,11 +1,18 @@
 // ─── Analytics Engine Query Helper ───────────────────────────────────────────
-// Queries the Cloudflare Analytics Engine SQL API from within the Worker.
-// All queries are scoped to a single tenant via blob1 = tenant_id.
+// Reads Analytics Engine through the Analytics SQL binding (`ANALYTICS_SQL`).
+// All queries are scoped to a single tenant via blob1 = tenant_id, written into
+// the statement as a literal: the caches key on the statement text, so bound
+// `params` would give two academies the same key.
 //
-// Every SQL API POST is a read query. Analytics Engine is not currently billed,
-// but Cloudflare publishes future read-query pricing, so overview / realtime /
-// sections go through a colo Cache API (60s) plus an isolate Map L1 to keep the
-// request count bounded. Pattern matches backend audit analytics SQL caching.
+// Dialect: COUNT, SUM, countIf and sumIf are sample-weighted by the engine
+// (there is no `_sample_interval` column), every statement needs a lower
+// `timestamp` bound, and ORDER BY / GROUP BY name real columns (an alias of a
+// plain column is not found).
+//
+// Analytics Engine is not currently billed, but Cloudflare publishes future
+// read-query pricing, so overview / realtime / sections go through a colo Cache
+// API (60s) plus an isolate Map L1 to keep the query count bounded. Pattern
+// matches backend audit analytics SQL caching.
 
 import type { Env } from "@/env.ts";
 import type {
@@ -21,41 +28,55 @@ import type {
 import { SAFE_TENANT_ID } from "@/lib/utils.ts";
 import { IsolateLeaseCoalescer } from "@/lib/isolate-lease.ts";
 
-const DEFAULT_ANALYTICS_DATASET = "manhali_analytics";
-const SAFE_ANALYTICS_DATASET = /^[A-Za-z_][A-Za-z0-9_]*$/;
+/**
+ * The only dataset each environment may read. The SQL binding can read every
+ * dataset in the account, sandbox shares the production account, and local runs
+ * must never read production figures.
+ */
+const ANALYTICS_DATASETS: Readonly<Record<string, string>> = {
+  production: "manhali_analytics",
+  staging: "manhali_analytics_sandbox",
+  development: "manhali_analytics_sandbox",
+};
+
+/** Why a query failed. `temporary` and `timeout` can clear on their own; `permanent` fails the same way again. */
+export type AnalyticsFailure = "temporary" | "timeout" | "permanent";
 
 /**
- * An allowlisted representation of an Analytics Engine SQL API error.
- * Never retain the response body, request headers, bearer token, or SQL text.
+ * A failed Analytics SQL query, as a classification only: the provider's message
+ * may echo SQL or tenant data, so nothing of it is kept.
  */
 export class AnalyticsEngineQueryError extends Error {
-  readonly status: number;
-  readonly rayId: string | null;
-  /** How long the SQL API asked callers to wait, in seconds, when it said so. */
-  readonly retryAfterSeconds: number | null;
+  readonly failure: AnalyticsFailure;
 
-  constructor(
-    status: number,
-    rayId: string | null,
-    reason?: string,
-    retryAfterSeconds: number | null = null,
-  ) {
-    super(reason ?? `Analytics Engine query failed with HTTP ${status}`);
+  constructor(failure: AnalyticsFailure, reason?: string) {
+    super(reason ?? `Analytics Engine query failed (${failure})`);
     this.name = "AnalyticsEngineQueryError";
-    this.status = status;
-    this.rayId = rayId;
-    this.retryAfterSeconds = retryAfterSeconds;
+    this.failure = failure;
   }
 }
 
-/** Resolve the AE SQL table name. Production default is manhali_analytics. */
+/**
+ * The dataset of this environment. `ANALYTICS_DATASET` may only name that one:
+ * anything else throws before a statement is built.
+ */
 export function resolveAnalyticsDataset(env: Env): string {
-  const raw = env.ANALYTICS_DATASET?.trim();
-  if (!raw) return DEFAULT_ANALYTICS_DATASET;
-  if (!SAFE_ANALYTICS_DATASET.test(raw)) {
-    throw new Error(`Invalid ANALYTICS_DATASET: "${raw}"`);
+  const dataset = Object.hasOwn(ANALYTICS_DATASETS, env.ENVIRONMENT)
+    ? ANALYTICS_DATASETS[env.ENVIRONMENT]
+    : undefined;
+  if (dataset === undefined) {
+    throw new Error("No Analytics Engine dataset for this ENVIRONMENT");
   }
-  return raw;
+  const configured = env.ANALYTICS_DATASET?.trim();
+  if (configured && configured !== dataset) {
+    throw new Error("ANALYTICS_DATASET does not match this ENVIRONMENT");
+  }
+  return dataset;
+}
+
+/** The FROM source of a statement. */
+function datasetSource(env: Env): string {
+  return `events.analyticsEngine."${resolveAnalyticsDataset(env)}"`;
 }
 
 // ─── Input Validation ────────────────────────────────────────────────────────
@@ -92,19 +113,19 @@ const CACHE_NAMESPACE = "analytics-query-v1:manhali-analytics";
 const CACHE_ORIGIN = "https://analytics-query.manhali.internal/v1/";
 
 const queryL1 = new Map<string, { expiresAt: number; value: unknown }>();
-/** Hard ceiling per upstream call: keeps a stalled SQL API from chaining waits. */
-const SQL_API_TIMEOUT_MS = 10_000;
+/** Hard ceiling per query: keeps a stalled query from chaining waits. */
+const SQL_TIMEOUT_MS = 10_000;
 /**
  * Concurrent callers of one query share one upstream call by lease, never by
  * awaiting the promise of the request that started it (`isolate-lease.ts`).
  * A typical query answers well inside the follower wait. A leader silent past
  * it is most likely a request that was canceled (a dashboard closed mid-load),
  * which costs the next viewer this wait, not a stranded dashboard; a live query
- * slower than it (up to `SQL_API_TIMEOUT_MS`) gets at most one more call per
- * wait. A lease outlives the longest live call (cache read, then the SQL call).
+ * slower than it (up to `SQL_TIMEOUT_MS`) gets at most one more call per
+ * wait. A lease outlives the longest live call (cache read, then the query).
  */
 const queryFlights = new IsolateLeaseCoalescer<unknown>({
-  leaseTtlMs: 2 * SQL_API_TIMEOUT_MS,
+  leaseTtlMs: 2 * SQL_TIMEOUT_MS,
   followerWaitMs: 3_000,
   maxKeys: QUERY_INFLIGHT_MAX,
 });
@@ -224,60 +245,52 @@ export function clearAnalyticsQueryCache(): void {
   cacheHandle = undefined;
 }
 
-// ─── SQL API Client ──────────────────────────────────────────────────────────
+// ─── Analytics SQL Binding ───────────────────────────────────────────────────
 
+/**
+ * One query through the binding, with a hard ceiling: the binding takes no
+ * signal, so a stalled call is raced against a timer.
+ */
 async function fetchAnalyticsEngine(
   env: Env,
   sql: string,
 ): Promise<AnalyticsEngineResponse> {
-  const endpoint = `https://api.cloudflare.com/client/v4/accounts/${env.ACCOUNT_ID}/analytics_engine/sql`;
-
-  let response: Response;
-  try {
-    response = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${env.CF_API_TOKEN}`,
-      },
-      body: sql,
-      signal: AbortSignal.timeout(SQL_API_TIMEOUT_MS),
-    });
-  } catch (error) {
-    // A timeout is reported like any other upstream failure so /api/sections
-    // degrades section-by-section and the API returns a classified error.
-    if (error instanceof Error && error.name === "TimeoutError") {
-      throw new AnalyticsEngineQueryError(
-        0,
-        null,
-        `Analytics Engine query timed out after ${SQL_API_TIMEOUT_MS}ms`,
-      );
-    }
-    throw error;
-  }
-
-  if (!response.ok) {
-    // Provider bodies are intentionally neither retained nor logged: an
-    // upstream may echo SQL, tenant data, or credentials under an unknown key.
-    try {
-      await response.body?.cancel();
-    } catch {
-      // Error classification must not be replaced by a body-disposal failure.
-    }
+  const binding = env.ANALYTICS_SQL;
+  if (!binding) {
     throw new AnalyticsEngineQueryError(
-      response.status,
-      response.headers.get("cf-ray"),
-      undefined,
-      parseRetryAfter(response.headers.get("retry-after")),
+      "permanent",
+      "The ANALYTICS_SQL binding is not configured",
     );
   }
 
-  return response.json() as Promise<AnalyticsEngineResponse>;
-}
-
-/** `Retry-After` as whole seconds; the HTTP-date form and junk are ignored. */
-function parseRetryAfter(header: string | null): number | null {
-  const value = header?.trim() ?? "";
-  return /^\d{1,6}$/.test(value) ? Number(value) : null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const query = binding.query<Record<string, string | number>>({ query: sql });
+    // A query that loses the race still settles later; its rejection is handled here.
+    query.catch(() => undefined);
+    const result = await Promise.race([
+      query,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new AnalyticsEngineQueryError("timeout")),
+          SQL_TIMEOUT_MS,
+        );
+      }),
+    ]);
+    // A reply without rows is a failed query, never an empty result.
+    if (!Array.isArray(result?.data)) {
+      throw new AnalyticsEngineQueryError("permanent");
+    }
+    return { data: result.data, rows: result.rows };
+  } catch (error) {
+    if (error instanceof AnalyticsEngineQueryError) throw error;
+    const retryable = (error as { retryable?: unknown } | null)?.retryable;
+    throw new AnalyticsEngineQueryError(
+      retryable === true ? "temporary" : "permanent",
+    );
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** How long a period figure may stand in for a refused query. */
@@ -286,11 +299,11 @@ const LAST_GOOD_SECONDS = 60 * 60;
 const REALTIME_LAST_GOOD_SECONDS = 5 * 60;
 
 /**
- * One SQL read, cached for {@link QUERY_CACHE_TTL_SECONDS}. When the SQL API
- * refuses, fails or times out, the last answer it gave for the same statement
- * is served for up to `lastGoodSeconds` (and logged), so a rate-limited minute
- * does not blank a dashboard. With no recent answer the failure is thrown: it
- * is never turned into an empty result.
+ * One SQL read, cached for {@link QUERY_CACHE_TTL_SECONDS}. When the query
+ * fails temporarily or times out, the last answer it gave for the same
+ * statement is served for up to `lastGoodSeconds` (and logged), so a refused
+ * minute does not blank a dashboard. With no recent answer the failure is
+ * thrown: it is never turned into an empty result.
  */
 async function queryAnalyticsEngine(
   env: Env,
@@ -311,10 +324,8 @@ async function queryAnalyticsEngine(
       console.warn(
         JSON.stringify({
           event: "analytics_last_good_served",
-          upstream: "analytics_engine_sql_api",
-          upstreamStatus: error.status,
-          upstreamRayId: error.rayId,
-          retryAfterSeconds: error.retryAfterSeconds,
+          upstream: "analytics_sql_binding",
+          failure: error.failure,
         }),
       );
       return lastGood;
@@ -326,57 +337,49 @@ type Settled<L extends readonly (() => Promise<unknown>)[]> = {
   -readonly [K in keyof L]: PromiseSettledResult<Awaited<ReturnType<L[K]>>>;
 };
 
-/** A failure that can clear on its own: a rate limit (429), a server-side failure or a timeout (status 0). */
+/** A failure that can clear on its own: the last good answer may stand in for it. */
 function isTemporary(reason: unknown): reason is AnalyticsEngineQueryError {
   return (
     reason instanceof AnalyticsEngineQueryError &&
-    (reason.status === 0 || reason.status === 429 || reason.status >= 500)
+    reason.failure !== "permanent"
   );
 }
 
-/** The pause before a second attempt, and the longest one a request may wait. */
+/** The pause before a second attempt. */
 const RETRY_DELAY_MS = 500;
-const RETRY_DELAY_MAX_MS = 2_000;
 
 /**
- * How long to wait before trying a failed query again, or null when a second
- * attempt cannot help this request: a timeout would wait as long again, other
- * 4xx answers fail the same way, and a rate limit that asks for a longer pause
- * than a request may take would only be refused again.
+ * Whether a second attempt can help this request: a timeout would wait as long
+ * again, and a permanent failure fails the same way.
  */
-function retryDelayMs(reason: unknown): number | null {
-  if (!isTemporary(reason) || reason.status === 0) return null;
-  const asked = (reason.retryAfterSeconds ?? 0) * 1_000;
-  return asked > RETRY_DELAY_MAX_MS ? null : Math.max(asked, RETRY_DELAY_MS);
+function isWorthRetrying(reason: unknown): boolean {
+  return (
+    reason instanceof AnalyticsEngineQueryError &&
+    reason.failure === "temporary"
+  );
 }
 
 /**
  * Run independent queries together. After one pause, the queries that failed
  * transiently are re-run once, one at a time, so a cold burst costs latency and
- * never data. The first of them that is rate limited again ends the re-runs:
- * the limit is shared, so the rest would only add to it.
+ * never data. The first of them that fails that way again ends the re-runs:
+ * the cause is shared, so the rest would only add to it.
  */
 async function settleIndependent<
   const L extends readonly (() => Promise<unknown>)[],
 >(loads: L): Promise<Settled<L>> {
   const results = await Promise.allSettled(loads.map((load) => load()));
-  const delays = results.map((result) =>
-    result.status === "rejected" ? retryDelayMs(result.reason) : null,
+  const retries = results.flatMap((result, index) =>
+    result.status === "rejected" && isWorthRetrying(result.reason)
+      ? [index]
+      : [],
   );
-  const pauseMs = Math.max(0, ...delays.map((delay) => delay ?? 0));
-  if (pauseMs > 0) {
-    await new Promise<void>((resolve) => setTimeout(resolve, pauseMs));
-    for (const [index, delay] of delays.entries()) {
-      if (delay === null) continue;
+  if (retries.length > 0) {
+    await new Promise<void>((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+    for (const index of retries) {
       const again = (await Promise.allSettled([loads[index]!()]))[0]!;
       results[index] = again;
-      if (
-        again.status === "rejected" &&
-        again.reason instanceof AnalyticsEngineQueryError &&
-        again.reason.status === 429
-      ) {
-        break;
-      }
+      if (again.status === "rejected" && isWorthRetrying(again.reason)) break;
     }
   }
   // The array holds one result per load, in order; TS cannot see that.
@@ -394,10 +397,9 @@ function valueOf<T>(result: PromiseSettledResult<T>): T {
  * Slim dashboard overview: total views, unique visitors, avg time-on-page.
  * One AE SQL. Top pages live on /api/pages and /api/sections.
  *
- * Note on sampling: view/event totals are reconstructed with
- * SUM(_sample_interval), but COUNT(DISTINCT blob3) (uniqueVisitors) cannot be
- * sample-weighted, so under heavy sampling it is a lower-bound estimate and
- * should not be compared 1:1 against the scaled totals.
+ * Note on sampling: the engine weights counts and sums, but COUNT(DISTINCT
+ * blob3) (uniqueVisitors) cannot be sample-weighted, so under heavy sampling it
+ * is a lower-bound estimate and should not be compared 1:1 against the totals.
  */
 export async function getOverview(
   env: Env,
@@ -411,16 +413,16 @@ export async function getOverview(
   return withCachedResult(
     `overview:${dataset}:${tenantId}:${days}`,
     async () => {
-      // ClickHouse-style AE SQL: one scan for pageview totals + beacon duration.
-      // Duration uses the documented sampling weight on both numerator and
-      // denominator; AVG(double2) would bias rows with different intervals.
+      // One scan for pageview totals and beacon duration. countIf and sumIf are
+      // sample-weighted, so their quotient is the weighted mean; AVG(double2)
+      // over the whole window would count pageview rows as zero seconds.
       const sql = `
     SELECT
-      SUM(if(blob11 = 'pageview', _sample_interval, 0)) AS total_views,
+      countIf(blob11 = 'pageview') AS total_views,
       COUNT(DISTINCT blob3) AS unique_visitors,
-      SUM(if(blob11 = 'beacon', double2 * _sample_interval, 0.0)) /
-        SUM(if(blob11 = 'beacon', _sample_interval, 0)) AS avg_time_on_page
-    FROM ${dataset}
+      sumIf(double2, blob11 = 'beacon') AS beacon_seconds,
+      countIf(blob11 = 'beacon') AS beacons
+    FROM ${datasetSource(env)}
     WHERE blob1 = '${escapeSql(tenantId)}'
       AND (blob11 = 'pageview' OR blob11 = 'beacon')
       AND timestamp >= NOW() - INTERVAL '${days}' DAY
@@ -431,7 +433,9 @@ export async function getOverview(
       ]);
       const overviewResult = valueOf(settled);
       const overview = overviewResult.data[0];
-      const avgTime = Number(overview?.avg_time_on_page ?? 0);
+      const beacons = Number(overview?.beacons ?? 0);
+      const avgTime =
+        beacons > 0 ? Number(overview?.beacon_seconds ?? 0) / beacons : 0;
 
       return {
         totalViews: Number(overview?.total_views ?? 0),
@@ -455,18 +459,17 @@ export async function getTopPages(
   validateTenantId(tenantId);
   days = clampInt(days, 30, 1, 90);
   limit = clampInt(limit, 20, 1, 100);
-  const dataset = resolveAnalyticsDataset(env);
 
   const sql = `
     SELECT
       blob2 AS page_path,
-      SUM(_sample_interval) AS views,
+      COUNT(*) AS views,
       COUNT(DISTINCT blob3) AS unique_visitors
-    FROM ${dataset}
+    FROM ${datasetSource(env)}
     WHERE blob1 = '${escapeSql(tenantId)}'
       AND blob11 = 'pageview'
       AND timestamp >= NOW() - INTERVAL '${days}' DAY
-    GROUP BY page_path
+    GROUP BY blob2
     ORDER BY views DESC
     LIMIT ${limit}
   `;
@@ -492,7 +495,6 @@ export async function getTopReferrers(
   validateTenantId(tenantId);
   days = clampInt(days, 30, 1, 90);
   limit = clampInt(limit, 20, 1, 100);
-  const dataset = resolveAnalyticsDataset(env);
 
   const sql = `
     SELECT
@@ -500,13 +502,13 @@ export async function getTopReferrers(
       blob8 AS utm_source,
       blob9 AS utm_medium,
       blob10 AS utm_campaign,
-      SUM(_sample_interval) AS views
-    FROM ${dataset}
+      COUNT(*) AS views
+    FROM ${datasetSource(env)}
     WHERE blob1 = '${escapeSql(tenantId)}'
       AND blob11 = 'pageview'
       AND timestamp >= NOW() - INTERVAL '${days}' DAY
       AND (blob7 != '' OR blob8 != '' OR blob9 != '' OR blob10 != '')
-    GROUP BY referrer, utm_source, utm_medium, utm_campaign
+    GROUP BY blob7, blob8, blob9, blob10
     ORDER BY views DESC
     LIMIT ${limit}
   `;
@@ -532,19 +534,18 @@ export async function getGeoBreakdown(
 ): Promise<GeoStat[]> {
   validateTenantId(tenantId);
   days = clampInt(days, 30, 1, 90);
-  const dataset = resolveAnalyticsDataset(env);
 
   const sql = `
     SELECT
       blob4 AS country,
       blob5 AS city,
-      SUM(_sample_interval) AS views,
+      COUNT(*) AS views,
       COUNT(DISTINCT blob3) AS unique_visitors
-    FROM ${dataset}
+    FROM ${datasetSource(env)}
     WHERE blob1 = '${escapeSql(tenantId)}'
       AND blob11 = 'pageview'
       AND timestamp >= NOW() - INTERVAL '${days}' DAY
-    GROUP BY country, city
+    GROUP BY blob4, blob5
     ORDER BY views DESC
     LIMIT 50
   `;
@@ -569,18 +570,17 @@ export async function getDeviceBreakdown(
 ): Promise<DeviceStat[]> {
   validateTenantId(tenantId);
   days = clampInt(days, 30, 1, 90);
-  const dataset = resolveAnalyticsDataset(env);
 
   const sql = `
     SELECT
       blob6 AS device_type,
-      SUM(_sample_interval) AS views,
+      COUNT(*) AS views,
       COUNT(DISTINCT blob3) AS unique_visitors
-    FROM ${dataset}
+    FROM ${datasetSource(env)}
     WHERE blob1 = '${escapeSql(tenantId)}'
       AND blob11 = 'pageview'
       AND timestamp >= NOW() - INTERVAL '${days}' DAY
-    GROUP BY device_type
+    GROUP BY blob6
     ORDER BY views DESC
   `;
 
@@ -606,7 +606,7 @@ export async function getRealtime(
   return withCachedResult(`realtime:${dataset}:${tenantId}`, async () => {
     const totalSql = `
     SELECT COUNT(DISTINCT blob3) AS current_visitors
-    FROM ${dataset}
+    FROM ${datasetSource(env)}
     WHERE blob1 = '${escapeSql(tenantId)}'
       AND blob11 = 'pageview'
       AND timestamp >= NOW() - INTERVAL '30' MINUTE
@@ -616,11 +616,11 @@ export async function getRealtime(
     SELECT
       blob2 AS page_path,
       COUNT(DISTINCT blob3) AS visitors
-    FROM ${dataset}
+    FROM ${datasetSource(env)}
     WHERE blob1 = '${escapeSql(tenantId)}'
       AND blob11 = 'pageview'
       AND timestamp >= NOW() - INTERVAL '30' MINUTE
-    GROUP BY page_path
+    GROUP BY blob2
     ORDER BY visitors DESC
     LIMIT 10
   `;
@@ -655,18 +655,17 @@ export async function getCustomEvents(
   validateTenantId(tenantId);
   days = clampInt(days, 30, 1, 90);
   limit = clampInt(limit, 20, 1, 100);
-  const dataset = resolveAnalyticsDataset(env);
 
   const sql = `
     SELECT
       blob12 AS event_name,
-      SUM(_sample_interval) AS total_events,
+      COUNT(*) AS total_events,
       COUNT(DISTINCT blob3) AS unique_visitors
-    FROM ${dataset}
+    FROM ${datasetSource(env)}
     WHERE blob1 = '${escapeSql(tenantId)}'
       AND blob11 = 'event'
       AND timestamp >= NOW() - INTERVAL '${days}' DAY
-    GROUP BY event_name
+    GROUP BY blob12
     ORDER BY total_events DESC
     LIMIT ${limit}
   `;
@@ -763,10 +762,8 @@ function logSectionFailure(
     console.error(
       JSON.stringify({
         ...common,
-        upstream: "analytics_engine_sql_api",
-        upstreamStatus: reason.status,
-        upstreamRayId: reason.rayId,
-        retryAfterSeconds: reason.retryAfterSeconds,
+        upstream: "analytics_sql_binding",
+        failure: reason.failure,
       }),
     );
   } else {
@@ -784,10 +781,11 @@ function logSectionFailure(
 
 // ─── SQL Escape ──────────────────────────────────────────────────────────────
 
-/** Escape a string for use in AE SQL. Strips control characters and escapes quotes + backslashes. */
+/**
+ * Escape a string for a single-quoted literal. Doubling the quote is the only
+ * escape the dialect is known to honour, so backslashes and control characters
+ * are removed rather than escaped.
+ */
 export function escapeSql(value: string): string {
-  return value
-    .replace(/[\0\x08\x09\x1a\n\r]/g, "")
-    .replace(/\\/g, "\\\\")
-    .replace(/'/g, "''");
+  return value.replace(/[\x00-\x1f\x7f\\]/g, "").replace(/'/g, "''");
 }
