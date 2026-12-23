@@ -402,6 +402,52 @@ describe("a tick", () => {
   });
 });
 
+/**
+ * Answers from a description of a fleet's pages instead of raw rows, for days too large to hold: each academy has
+ * `paths` distinct paths of `length` characters, one view each, and no other list. `counted` is the length its share is
+ * measured as, when that is not what arrives.
+ */
+function pagesFleet(academies: readonly { id: string; paths: number; length?: number; counted?: number }[]) {
+  const sent = { rows: 0, characters: 0 };
+  const sorted = [...academies].sort((a, b) => (a.id < b.id ? -1 : 1));
+  const answer = (statement: string): AnalyticsRow[] => {
+    const value = (operator: string) => new RegExp(`index1 ${operator} '([^']*)'`).exec(statement)?.[1];
+    const [only, after, upTo, below] = [value("="), value(">"), value("<="), value("<")];
+    const skipped = /NOT IN \(([^)]*)\)/.exec(statement)?.[1] ?? "";
+    const wanted = sorted.filter(
+      ({ id }) =>
+        (only === undefined || id === only) &&
+        (after === undefined || id > after) &&
+        (upTo === undefined || id <= upTo) &&
+        (below === undefined || id < below) &&
+        !skipped.includes(`'${id}'`),
+    );
+    const limit = Number(/LIMIT (\d+)/.exec(statement)![1]);
+    const rows: AnalyticsRow[] = [];
+    if (statement.includes("time_count")) {
+      for (const { id, paths } of wanted.slice(0, limit)) {
+        rows.push({ index1: id, views: paths, visitors: 1, time_sum: 0, time_count: 0 });
+      }
+    } else if (statement.includes("COUNT(DISTINCT blob2)")) {
+      for (const { id, paths, length = 8, counted = length } of wanted.slice(0, limit)) {
+        rows.push({ index1: id, views: paths, keys0: paths, chars0: paths * counted });
+      }
+    } else if (statement.includes("blob2")) {
+      const cut = Number(/substring\(blob2, 1, (\d+)\)/.exec(statement)?.[1] ?? Number.POSITIVE_INFINITY);
+      for (const { id, paths, length = 8 } of wanted) {
+        for (let index = 0; index < paths && rows.length < limit; index += 1) {
+          const path = `/${index}/`.padEnd(length, "x").slice(0, cut);
+          rows.push({ index1: id, path, views: 1, visitors: 1 });
+          sent.characters += path.length + id.length;
+        }
+      }
+    }
+    sent.rows += rows.length;
+    return rows;
+  };
+  return { answer, sent };
+}
+
 describe("an answer that reaches the row limit", () => {
   it("is read again by academy id range until every part is whole", async () => {
     const fixture = setup();
@@ -457,6 +503,7 @@ describe("an answer that reaches the row limit", () => {
     const day = parseDayBreakdowns(rowOf(fixture, "a").breakdowns);
     expect(day[list]).toHaveLength(50);
     expect(day.other[list]).toBe(10_000);
+    expect(day.partial).toEqual([list]);
   });
 
   it("keeps the top rows of one academy at the limit and counts the rest as other", async () => {
@@ -468,11 +515,12 @@ describe("an answer that reaches the row limit", () => {
     await runRollupTick(fixture.env);
 
     // The full answer, the one long academy's top rows, and whatever else the day holds.
-    expect(fixture.sql.sql.filter((statement) => statement.includes("GROUP BY index1, blob2"))).toHaveLength(3);
+    expect(fixture.sql.sql.filter((statement) => statement.includes("GROUP BY index1, path"))).toHaveLength(3);
     const lists = parseDayBreakdowns(rowOf(fixture, "a").breakdowns);
     expect(lists.pages[0]).toEqual(["/popular", 3, 1]);
     expect(lists.pages).toHaveLength(100);
     expect(lists.other.pages).toBe(10_053 - 3 - 99);
+    expect(lists.partial).toEqual(["pages"]);
     expect(closedDays(fixture)).toEqual([YESTERDAY]);
   });
 
@@ -490,7 +538,7 @@ describe("an answer that reaches the row limit", () => {
     expect(closedDays(fixture)).toEqual([YESTERDAY]);
   }, 30_000);
 
-  it("never closes a day whose split did not finish within the row bounds of a day and a tick", async () => {
+  it("stops reading lists at the day's row bound and closes with what it has", async () => {
     const fixture = setup();
     const older = candidateDays(NOW)[40]!;
     onlyOpen(fixture, [older, YESTERDAY]);
@@ -503,13 +551,13 @@ describe("an answer that reaches the row limit", () => {
       return [...match[1]!].reduce((value, digit) => value * 36n + BigInt(Number.parseInt(digit, 36)), 0n);
     };
     fixture.sql.answer = (statement): AnalyticsRow[] => {
-      if (!statement.includes("GROUP BY index1, blob2")) return fixture.data.answer(statement);
+      if (!statement.includes("GROUP BY index1, path")) return fixture.data.answer(statement);
       const low = bound(statement, ">", 0n);
       const high = bound(statement, "<=", bound(statement, "<", 36n ** 59n));
       const step = (high - low) / 10_001n;
       return Array.from({ length: 10_000 }, (_, index) => ({
         index1: id(low + BigInt(index + 1) * step),
-        blob2: "/",
+        path: "/",
         views: 1,
         visitors: 1,
       }));
@@ -517,13 +565,13 @@ describe("an answer that reaches the row limit", () => {
 
     await runRollupTick(fixture.env);
 
-    // Yesterday stops at its own bound (the 41st full answer passes 400,000 rows), the next day at what the tick has
-    // left.
-    expect(fixture.sql.sql.filter((statement) => dayRead(statement) === YESTERDAY)).toHaveLength(43);
-    expect(fixture.sql.sql.filter((statement) => dayRead(statement) === older)).toHaveLength(5);
-    expect(closedDays(fixture)).toEqual([]);
-    expect(stored(fixture)).toEqual([]);
-    expect(signals(fixture)).toEqual(["analytics-rollup-late:yesterday"]);
+    // Each full answer is 10,000 rows, so the bound of 300,000 comes within about 30 statements, and the tick starts no
+    // further day after that many rows.
+    const read = fixture.sql.sql.filter((statement) => dayRead(statement) === YESTERDAY).length;
+    expect(read).toBeGreaterThan(25);
+    expect(read).toBeLessThan(40);
+    expect(fixture.sql.sql.filter((statement) => dayRead(statement) === older)).toEqual([]);
+    expect(closedDays(fixture)).toEqual([YESTERDAY]);
   }, 30_000);
 
   it("reads alone an academy whose few values combine into many rows", async () => {
@@ -567,29 +615,6 @@ describe("an answer that reaches the row limit", () => {
     expect(pages.map((day) => day.pages.length + day.other.pages)).toEqual([2_100, 2_100, 2_100, 2_100, 2_100, 1_800]);
     expect(closedDays(fixture)).toEqual([YESTERDAY]);
   }, 30_000);
-
-  it("never closes a day that needs more statements than one day may use", async () => {
-    const fixture = setup();
-    onlyOpen(fixture, [YESTERDAY]);
-    // 800 academies of 2,000 distinct paths, four to a range: 200 ranges.
-    fixture.sql.answer = (statement): AnalyticsRow[] => {
-      if (statement.includes("keys0")) {
-        return statement.includes("index1 >")
-          ? []
-          : Array.from({ length: 800 }, (_, index) => ({ index1: `t${index}`, views: 2_000, keys0: 2_000 }));
-      }
-      if (!statement.includes("GROUP BY index1, blob2") || statement.includes("index1 <")) return [];
-      if (statement.includes("index1 >")) return [];
-      return Array.from({ length: 10_000 }, (_, index) => ({ index1: "t0", blob2: `/${index}`, views: 1, visitors: 1 }));
-    };
-
-    await runRollupTick(fixture.env);
-
-    expect(fixture.sql.sql).toHaveLength(150);
-    expect(closedDays(fixture)).toEqual([]);
-    expect(stored(fixture)).toEqual([]);
-    expect(signals(fixture)).toEqual(["analytics-rollup-late:yesterday"]);
-  });
 
   it("starts no further day in a tick that has already read many rows", async () => {
     const fixture = setup();
@@ -685,7 +710,7 @@ describe("a day some academies are flooding", () => {
     }
   }, 120_000);
 
-  it("closes a day of 2,000 academies with 100 pages and 50 places each, none of them flooded", async () => {
+  it("closes a day of 2,000 academies with 100 pages and 50 places each, past the row bound", async () => {
     const fixture = setup();
     onlyOpen(fixture, [YESTERDAY]);
     fixture.data.add(
@@ -702,10 +727,14 @@ describe("a day some academies are flooding", () => {
     expect(closedDays(fixture)).toEqual([YESTERDAY]);
     const rows = stored(fixture);
     expect(rows).toHaveLength(2_000);
-    expect(rows.every((row) => row.views === 100)).toBe(true);
-    expect(lists(fixture, academy(1_234)).pages).toHaveLength(100);
-    expect(lists(fixture, academy(1_234)).other.pages).toBe(0);
-    expect(lists(fixture, academy(1_234)).geo).toHaveLength(50);
+    const days = rows.map((row) => ({ views: row.views, ...parseDayBreakdowns(row.breakdowns) }));
+    expect(days.every((day) => day.views === 100)).toBe(true);
+    expect(days.every((day) => held(day.pages, 1) + day.other.pages === 100)).toBe(true);
+    expect(days.every((day) => held(day.geo, 2) + day.other.geo === 100)).toBe(true);
+    // 344,000 rows against 300,000: most academies are listed whole, and each list left short says so.
+    expect(days.filter((day) => day.pages.length === 100 && day.geo.length === 50).length).toBeGreaterThan(1_400);
+    expect(days.every((day) => day.pages.length === 100 || day.partial?.includes("pages"))).toBe(true);
+    expect(days.every((day) => day.geo.length === 50 || day.partial?.includes("geo"))).toBe(true);
   }, 120_000);
 
   it("reads alone only so many academies a day, and keeps the rest's totals in other", async () => {
@@ -725,28 +754,11 @@ describe("a day some academies are flooding", () => {
     expect(kept.filter((day) => day.events.length === 50)).toHaveLength(60);
     expect(kept.filter((day) => day.events.length === 0)).toHaveLength(1);
     expect(kept.every((day) => held(day.events, 1) + day.other.events === 2_001)).toBe(true);
+    expect(kept.every((day) => day.partial?.join() === "events")).toBe(true);
     const line = JSON.parse(logged.find((entry) => entry.includes("analytics_rollup_lists_dropped"))!);
     expect(line).toMatchObject({ day: YESTERDAY, lists: 1 });
     expect(logged.join("\n")).not.toContain(academy(3));
   }, 60_000);
-
-  it("fails a day whose answers carry too much text", async () => {
-    const fixture = setup();
-    onlyOpen(fixture, [YESTERDAY]);
-    const path = `/${"x".repeat(2_047)}`;
-    fixture.sql.answer = (statement): AnalyticsRow[] =>
-      statement.includes("GROUP BY index1, blob2")
-        ? Array.from({ length: 10_000 }, (_, index) => ({ index1: `t${index}`, blob2: path, views: 1, visitors: 1 }))
-        : [];
-
-    await runRollupTick(fixture.env);
-
-    // 10,000 paths of 2,048 characters are 20 million: the fifth such answer passes 100 million.
-    expect(fixture.sql.sql.filter((statement) => statement.includes("GROUP BY index1, blob2")).length).toBeLessThanOrEqual(5);
-    expect(closedDays(fixture)).toEqual([]);
-    expect(stored(fixture)).toEqual([]);
-    expect(signals(fixture)).toEqual(["analytics-rollup-late:yesterday"]);
-  });
 });
 
 describe("the stored breakdowns", () => {
@@ -852,6 +864,10 @@ describe("the stored breakdowns", () => {
       { events: undefined },
       { other: { pages: 0, referrers: 0, geo: 0 } },
       { other: { pages: 0, referrers: 0, geo: 0, events: null } },
+      { partial: [] },
+      { partial: ["devices"] },
+      { partial: ["pages", "pages"] },
+      { partial: "pages" },
     ]) {
       expect(changed(change), JSON.stringify(change)).toThrow();
     }
@@ -1250,5 +1266,100 @@ describe("a day that cannot be closed", () => {
 
     expect(closedDays(fixture)).toEqual([YESTERDAY]);
     expect(lateRows(fixture)).toEqual([]);
+  }, 30_000);
+});
+
+describe("a day too large to read whole", () => {
+  const name = (kind: string, index: number) => `${kind}${String(index).padStart(4, "0")}`;
+  const pagesOf = (fixture: Fixture, tenant: string) => parseDayBreakdowns(rowOf(fixture, tenant).breakdowns);
+  /** The academies whose totals are not exact, or whose pages do not add up to them. */
+  function inexact(fixture: Fixture, academies: readonly { id: string; paths: number }[]): string[] {
+    const rows = new Map(stored(fixture).map((row) => [row.tenant_id, row]));
+    return academies
+      .filter(({ id, paths }) => {
+        const row = rows.get(id);
+        if (row === undefined || row.views !== paths) return true;
+        const day = parseDayBreakdowns(row.breakdowns);
+        return day.pages.reduce((total, entry) => total + entry[1], 0) + day.other.pages !== paths;
+      })
+      .map(({ id }) => id);
+  }
+
+  it("closes within its bounds when many academies sit just under the threshold with the longest paths", async () => {
+    const fixture = setup();
+    onlyOpen(fixture, [YESTERDAY]);
+    const heavy = Array.from({ length: 250 }, (_, i) => ({ id: name("heavy", i), paths: 1_900, length: 2_048 }));
+    const normal = Array.from({ length: 200 }, (_, i) => ({ id: name("normal", i), paths: 3 }));
+    const fleet = pagesFleet([...heavy, ...normal]);
+    fixture.sql.answer = fleet.answer;
+
+    await runRollupTick(fixture.env);
+
+    expect(closedDays(fixture)).toEqual([YESTERDAY]);
+    expect(inexact(fixture, [...heavy, ...normal])).toEqual([]);
+    for (const { id } of normal) {
+      expect(pagesOf(fixture, id).pages.map((entry) => entry[0])).toEqual(["/0/xxxxx", "/1/xxxxx", "/2/xxxxx"]);
+      expect(pagesOf(fixture, id).partial).toBeUndefined();
+    }
+    // Some of the heavy ones are still listed, and those left out say so.
+    expect(heavy.filter(({ id }) => pagesOf(fixture, id).pages.length > 0).length).toBeGreaterThan(50);
+    expect(heavy.filter(({ id }) => pagesOf(fixture, id).partial?.includes("pages")).length).toBeGreaterThan(0);
+    expect(heavy.every(({ id }) => pagesOf(fixture, id).pages.length > 0 || pagesOf(fixture, id).partial)).toBe(true);
+    // One answer may pass a bound, never more.
+    expect(fleet.sent.rows).toBeLessThanOrEqual(310_000);
+    expect(fleet.sent.characters).toBeLessThanOrEqual(65_000_000);
+    expect(fixture.sql.sql.length).toBeLessThanOrEqual(150);
+    expect(signals(fixture)).toEqual([]);
+  }, 60_000);
+
+  it("still closes when the answers carry more text than the shares were measured at", async () => {
+    const fixture = setup();
+    onlyOpen(fixture, [YESTERDAY]);
+    const heavy = Array.from({ length: 200 }, (_, i) => ({ id: name("heavy", i), paths: 1_900, length: 2_048, counted: 8 }));
+    const fleet = pagesFleet(heavy);
+    fixture.sql.answer = fleet.answer;
+
+    await runRollupTick(fixture.env);
+
+    expect(closedDays(fixture)).toEqual([YESTERDAY]);
+    expect(inexact(fixture, heavy)).toEqual([]);
+    const unlisted = heavy.filter(({ id }) => pagesOf(fixture, id).pages.length === 0);
+    expect(unlisted.length).toBeGreaterThan(0);
+    expect(unlisted.every(({ id }) => pagesOf(fixture, id).partial?.includes("pages"))).toBe(true);
+    expect(fleet.sent.characters).toBeLessThanOrEqual(70_000_000);
+    expect(signals(fixture)).toEqual([]);
+  }, 60_000);
+
+  it("lists the lightest first when more academies are long than are read alone", async () => {
+    const fixture = setup();
+    onlyOpen(fixture, [YESTERDAY]);
+    const long = Array.from({ length: 200 }, (_, i) => ({ id: name("long", i), paths: 2_001 + i }));
+    const fleet = pagesFleet([...long, { id: "normal", paths: 3 }]);
+    fixture.sql.answer = fleet.answer;
+
+    await runRollupTick(fixture.env);
+
+    expect(closedDays(fixture)).toEqual([YESTERDAY]);
+    expect(inexact(fixture, [...long, { id: "normal", paths: 3 }])).toEqual([]);
+    expect(long.map(({ id }) => pagesOf(fixture, id).pages.length > 0)).toEqual(long.map((_, i) => i < 60));
+    expect(long.every(({ id }) => pagesOf(fixture, id).partial?.includes("pages"))).toBe(true);
+    const line = JSON.parse(logged.find((entry) => entry.includes("analytics_rollup_lists_dropped"))!);
+    expect(line).toMatchObject({ day: YESTERDAY, lists: 140 });
+    expect(logged.join("\n")).not.toContain("long00");
+  }, 60_000);
+
+  it("is left open only when its totals cannot be read", async () => {
+    const fixture = setup();
+    onlyOpen(fixture, [YESTERDAY]);
+    let next = 0;
+    fixture.sql.answer = (): AnalyticsRow[] =>
+      Array.from({ length: 10_000 }, () => ({ index1: `t${String((next += 1)).padStart(9, "0")}`, views: 1, visitors: 1, time_sum: 0, time_count: 0 }));
+
+    await runRollupTick(fixture.env);
+
+    expect(closedDays(fixture)).toEqual([]);
+    expect(stored(fixture)).toEqual([]);
+    expect(fixture.sql.sql.every((statement) => statement.includes("time_count"))).toBe(true);
+    expect(signals(fixture)).toEqual(["analytics-rollup-late:yesterday"]);
   }, 30_000);
 });

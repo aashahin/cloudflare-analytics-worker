@@ -25,13 +25,15 @@ export interface DayBreakdowns extends DayLists {
   v: 1;
   /** Views (for `events`, occurrences) of the rows a list does not hold. */
   other: Record<CutList, number>;
+  /** Lists that were not read whole: what they hold may not be their largest rows. Absent when every list was. */
+  partial?: CutList[];
 }
 
 /** A day's lists while its rows arrive, with what has already been left out of them. */
 export type DayListsSoFar = Omit<DayBreakdowns, "v">;
 
 export const BREAKDOWN_MAX_BYTES = 32 * 1024;
-const PATH_MAX_LENGTH = 512;
+export const PATH_MAX_LENGTH = 512;
 const LIST_MAX: Readonly<Record<CutList, number>> = { pages: 100, referrers: 50, geo: 50, events: 50 };
 const CUT_LISTS = Object.keys(LIST_MAX) as CutList[];
 /** Each row's strings (`s`) and counts (`n`). The strings are its key; the first count ranks it. */
@@ -158,9 +160,10 @@ export function encodeDayBreakdowns(
   for (const list of CUT_LISTS) {
     for (const entry of document[list].splice(LIST_MAX[list])) document.other[list] += countOf(list, entry);
   }
-  for (const list of CUT_LISTS) {
-    const views = viewsOfCutLists[list];
-    if (views === undefined) continue;
+  const partial = CUT_LISTS.filter((list) => viewsOfCutLists[list] !== undefined);
+  if (partial.length > 0) document.partial = partial;
+  for (const list of partial) {
+    const views = viewsOfCutLists[list]!;
     const held = document[list].reduce((total, entry) => total + countOf(list, entry), 0);
     document.other[list] = Math.max(document.other[list], views - held);
   }
@@ -201,12 +204,20 @@ function isList(value: unknown, shape: string): boolean {
   );
 }
 
+const isPartial = (value: unknown): boolean =>
+  Array.isArray(value) &&
+  value.length > 0 &&
+  new Set(value).size === value.length &&
+  value.every((list) => (CUT_LISTS as readonly unknown[]).includes(list));
+
 /** Reads a stored text back, and throws on anything that is not exactly this shape. */
 export function parseDayBreakdowns(text: string): DayBreakdowns {
   const value: unknown = JSON.parse(text);
   const lists = Object.keys(SHAPES) as (keyof DayLists)[];
+  const marked = isRecord(value) && Object.hasOwn(value, "partial");
   if (
-    !hasKeys(value, ["v", ...lists, "other"]) ||
+    !hasKeys(value, ["v", ...lists, "other", ...(marked ? ["partial"] : [])]) ||
+    (marked && !isPartial(value.partial)) ||
     value.v !== 1 ||
     !lists.every((list) => isList(value[list], SHAPES[list])) ||
     !hasKeys(value.other, CUT_LISTS) ||

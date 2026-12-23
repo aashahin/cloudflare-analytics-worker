@@ -18,10 +18,9 @@ import { writeReadFailureSignal, writeRollupLateSignal, type RollupLateSubject }
 import { AnalyticsEngineQueryError, signalPermanentFailure } from "@/lib/query-failures.ts";
 import {
   amount,
+  canStartDay,
   readDay,
-  TICK_ROW_LIMIT,
   TICK_ROWS,
-  TICK_STATEMENT_LIMIT,
   type DaySink,
   type ListName,
   type Row,
@@ -68,7 +67,7 @@ function text(row: Row, column: string): string {
 }
 
 const ENTRIES: { [L in ListName]: (row: Row) => DayLists[L][number] } = {
-  pages: (row) => [text(row, "blob2"), count(row, "views"), count(row, "visitors")],
+  pages: (row) => [text(row, "path"), count(row, "views"), count(row, "visitors")],
   referrers: (row) => [
     text(row, "blob7"),
     text(row, "blob8"),
@@ -186,7 +185,7 @@ function reportLate(env: Env, subject: RollupLateSubject): void {
  * Closes as many of `due`, in order, as the tick's bounds allow. A try is written
  * to D1, and counted in `tried`, before the day is read, so that a run killed by
  * the platform still leaves it. `broken` is a failure other than a refused query:
- * D1, the configuration, or a day too large to read.
+ * D1, the configuration, or a day whose totals are too large to read.
  */
 async function closeDays(
   env: Env,
@@ -199,8 +198,7 @@ async function closeDays(
   let closedRows = 0;
   let broken = false;
   for (const day of due.slice(0, ATTEMPTS_PER_TICK)) {
-    if (closed.length === CLOSES_PER_TICK || closedRows >= TICK_ROWS) break;
-    if (spent.rows >= TICK_ROW_LIMIT || spent.statements >= TICK_STATEMENT_LIMIT) break;
+    if (closed.length === CLOSES_PER_TICK || closedRows >= TICK_ROWS || !canStartDay(spent)) break;
     const rowsBefore = spent.rows;
     try {
       await recordAttempt(db, day, Date.now());

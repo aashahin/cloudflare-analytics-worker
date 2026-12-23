@@ -28,7 +28,7 @@ function translated(sql: string): string {
   return sql
     .replace(/events\.analyticsEngine\."(\w+)"/g, '"$1"')
     .replace(/countIf\(([^()]*)\)/g, "SUM(iif($1, 1, 0))")
-    .replace(/sumIf\((\w+), ([^()]*)\)/g, "SUM(iif($2, $1, 0))");
+    .replace(/sumIf\((length\(\w+\)|\w+), ([^()]*)\)/g, "SUM(iif($2, $1, 0))");
 }
 
 export function fakeDataset(name = "manhali_analytics") {
