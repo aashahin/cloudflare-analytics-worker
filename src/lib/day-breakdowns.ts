@@ -19,13 +19,16 @@ export interface DayLists {
 }
 
 /** Lists that are cut; devices are always whole. */
-type CutList = "pages" | "referrers" | "geo" | "events";
+export type CutList = "pages" | "referrers" | "geo" | "events";
 
 export interface DayBreakdowns extends DayLists {
   v: 1;
   /** Views (for `events`, occurrences) of the rows a list does not hold. */
   other: Record<CutList, number>;
 }
+
+/** A day's lists while its rows arrive, with what has already been left out of them. */
+export type DayListsSoFar = Omit<DayBreakdowns, "v">;
 
 export const BREAKDOWN_MAX_BYTES = 32 * 1024;
 const PATH_MAX_LENGTH = 512;
@@ -89,6 +92,33 @@ function mergedPages(pages: readonly PageEntry[]): PageEntry[] {
   return [...byPath.values()];
 }
 
+const noneLeftOut = (): Record<CutList, number> => ({ pages: 0, referrers: 0, geo: 0, events: 0 });
+
+export function emptyDayLists(): DayListsSoFar {
+  return { pages: [], referrers: [], geo: [], devices: [], events: [], other: noneLeftOut() };
+}
+
+/** Ranks a list, leaves in it what may be stored and adds the rest to `other`. */
+function keepTop<L extends CutList>(day: DayListsSoFar, list: L): void {
+  const entries: Entry[] = list === "pages" ? mergedPages(day.pages) : day[list];
+  const kept = ranked(list, entries);
+  for (const entry of kept.splice(LIST_MAX[list])) day.other[list] += countOf(list, entry);
+  day[list] = kept as DayListsSoFar[L];
+}
+
+/**
+ * Adds a row as it arrives. Its path is cut at once, and a list grown to twice what is stored is trimmed, so a day's
+ * rows are never all held.
+ */
+export function addEntry<L extends keyof DayLists>(day: DayListsSoFar, list: L, entry: DayLists[L][number]): void {
+  if (list === "pages") entry[0] = truncatePath(entry[0] as string);
+  const entries: Entry[] = day[list];
+  entries.push(entry);
+  if (list === "devices") return;
+  const cut = list as CutList;
+  if (entries.length >= 2 * LIST_MAX[cut]) keepTop(day, cut);
+}
+
 const encoder = new TextEncoder();
 const byteLength = (value: unknown): number => encoder.encode(JSON.stringify(value)).length;
 
@@ -108,13 +138,13 @@ function smallestTail(document: DayBreakdowns): CutList | undefined {
 }
 
 /**
- * The stored text of a day's lists. `viewsOfCutLists` gives the day's views for
- * a list whose answer the engine itself cut, so `other` counts the rows that
- * never arrived as well.
+ * The stored text of a day's lists. `viewsOfCutLists` gives all the views of a
+ * list that was not read whole, so `other` counts the rows that never arrived
+ * as well.
  */
 export function encodeDayBreakdowns(
-  lists: DayLists,
-  viewsOfCutLists: { pages?: number; geo?: number } = {},
+  lists: DayLists & { other?: Record<CutList, number> },
+  viewsOfCutLists: Partial<Record<CutList, number>> = {},
 ): string {
   const document: DayBreakdowns = {
     v: 1,
@@ -123,12 +153,12 @@ export function encodeDayBreakdowns(
     geo: ranked("geo", lists.geo),
     devices: ranked("devices", lists.devices),
     events: ranked("events", lists.events),
-    other: { pages: 0, referrers: 0, geo: 0, events: 0 },
+    other: { ...noneLeftOut(), ...lists.other },
   };
   for (const list of CUT_LISTS) {
     for (const entry of document[list].splice(LIST_MAX[list])) document.other[list] += countOf(list, entry);
   }
-  for (const list of ["pages", "geo"] as const) {
+  for (const list of CUT_LISTS) {
     const views = viewsOfCutLists[list];
     if (views === undefined) continue;
     const held = document[list].reduce((total, entry) => total + countOf(list, entry), 0);
