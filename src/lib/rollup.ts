@@ -9,7 +9,6 @@ import {
   addEntry,
   emptyDayLists,
   encodeDayBreakdowns,
-  type CutList,
   type DayLists,
   type DayListsSoFar,
 } from "@/lib/day-breakdowns.ts";
@@ -87,7 +86,7 @@ function addRow<L extends ListName>(day: DayListsSoFar, list: L, row: Row): void
 interface Academy extends Omit<DayRow, "tenantId" | "breakdowns"> {
   lists: DayListsSoFar;
   /** All the views of each list that was not read whole. */
-  cut: Partial<Record<CutList, number>>;
+  cut: Partial<Record<ListName, number>>;
 }
 
 /** Gathers a day's rows into one per academy seen by any statement, so one with only custom events is kept. */
@@ -122,7 +121,7 @@ function dayCollector() {
     },
     partial(list, id, views) {
       const academy = academyOf(id);
-      if (academy !== undefined && list !== "devices") academy.cut[list] = views;
+      if (academy !== undefined) academy.cut[list] = views;
     },
   };
 
@@ -281,9 +280,8 @@ export async function runRollupTick(env: Env, now: number = Date.now()): Promise
     }
   }
 
-  // One row a run.
-  if (known !== undefined) return;
   const stillOpen = open.filter((day) => !closed.includes(day));
   const subject = lateSubject(stillOpen, tried, now) ?? (broken || retentionFailed ? "yesterday" : undefined);
-  if (subject !== undefined) reportLate(env, subject);
+  // One row a run, unless the tick found the worse of the two.
+  if (subject !== undefined && known !== "expiring" && subject !== known) reportLate(env, subject);
 }

@@ -18,7 +18,7 @@ export interface DayLists {
   events: EventEntry[];
 }
 
-/** Lists that are cut; devices are always whole. */
+/** Lists that are cut to a length; an academy has only a few devices. */
 export type CutList = "pages" | "referrers" | "geo" | "events";
 
 export interface DayBreakdowns extends DayLists {
@@ -26,7 +26,7 @@ export interface DayBreakdowns extends DayLists {
   /** Views (for `events`, occurrences) of the rows a list does not hold. */
   other: Record<CutList, number>;
   /** Lists that were not read whole: what they hold may not be their largest rows. Absent when every list was. */
-  partial?: CutList[];
+  partial?: (keyof DayLists)[];
 }
 
 /** A day's lists while its rows arrive, with what has already been left out of them. */
@@ -44,6 +44,8 @@ const SHAPES: Readonly<Record<keyof DayLists, string>> = {
   devices: "snn",
   events: "snn",
 };
+
+const LISTS = Object.keys(SHAPES) as (keyof DayLists)[];
 
 type Entry = (string | number)[];
 
@@ -146,7 +148,7 @@ function smallestTail(document: DayBreakdowns): CutList | undefined {
  */
 export function encodeDayBreakdowns(
   lists: DayLists & { other?: Record<CutList, number> },
-  viewsOfCutLists: Partial<Record<CutList, number>> = {},
+  viewsOfCutLists: Partial<Record<keyof DayLists, number>> = {},
 ): string {
   const document: DayBreakdowns = {
     v: 1,
@@ -160,10 +162,11 @@ export function encodeDayBreakdowns(
   for (const list of CUT_LISTS) {
     for (const entry of document[list].splice(LIST_MAX[list])) document.other[list] += countOf(list, entry);
   }
-  const partial = CUT_LISTS.filter((list) => viewsOfCutLists[list] !== undefined);
+  const partial = LISTS.filter((list) => viewsOfCutLists[list] !== undefined);
   if (partial.length > 0) document.partial = partial;
-  for (const list of partial) {
-    const views = viewsOfCutLists[list]!;
+  for (const list of CUT_LISTS) {
+    const views = viewsOfCutLists[list];
+    if (views === undefined) continue;
     const held = document[list].reduce((total, entry) => total + countOf(list, entry), 0);
     document.other[list] = Math.max(document.other[list], views - held);
   }
@@ -208,18 +211,17 @@ const isPartial = (value: unknown): boolean =>
   Array.isArray(value) &&
   value.length > 0 &&
   new Set(value).size === value.length &&
-  value.every((list) => (CUT_LISTS as readonly unknown[]).includes(list));
+  value.every((list) => (LISTS as readonly unknown[]).includes(list));
 
 /** Reads a stored text back, and throws on anything that is not exactly this shape. */
 export function parseDayBreakdowns(text: string): DayBreakdowns {
   const value: unknown = JSON.parse(text);
-  const lists = Object.keys(SHAPES) as (keyof DayLists)[];
   const marked = isRecord(value) && Object.hasOwn(value, "partial");
   if (
-    !hasKeys(value, ["v", ...lists, "other", ...(marked ? ["partial"] : [])]) ||
+    !hasKeys(value, ["v", ...LISTS, "other", ...(marked ? ["partial"] : [])]) ||
     (marked && !isPartial(value.partial)) ||
     value.v !== 1 ||
-    !lists.every((list) => isList(value[list], SHAPES[list])) ||
+    !LISTS.every((list) => isList(value[list], SHAPES[list])) ||
     !hasKeys(value.other, CUT_LISTS) ||
     !Object.values(value.other).every(isCount)
   ) {

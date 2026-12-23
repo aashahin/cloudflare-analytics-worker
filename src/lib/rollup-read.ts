@@ -24,21 +24,21 @@ export type Row = AnalyticsEngineResponse["data"][number];
 const ROW_LIMIT = 10_000;
 /** An academy that may have more rows than this in a list is read alone: far above any stored list. */
 const ALONE_ABOVE = 2_000;
-/** The rows taken of an academy read alone: five times the longest stored list, for paths that become one when cut. */
-const ALONE_ROWS = 500;
+/** The rows taken of an academy read alone: twice the longest stored list, for paths that become one when cut. */
+const ALONE_ROWS = 200;
 /** Rows the academies of one statement may have: below the limit, for rows that arrive between the count and the read. */
 const GROUP_ROWS = 9_000;
 /** Characters of quoted ids in one statement, which may hold 10 KiB. */
 const GROUP_ID_TEXT = 8_500;
-/** Academies a day can always read alone, whatever the groups cost. More are read while the day's bounds last. */
-const ALONE_RESERVED = 60;
+/** Lists a day can always read alone, whatever the groups cost. More are read while the day's bounds last. */
+const ALONE_RESERVED = 100;
 /** Paths are cut in the statement, past the stored length, so that the stored cut can still step back to a whole character. */
 const PATH_CUT = PATH_MAX_LENGTH + 8;
 
 // What one day may cost, whatever is in it (`limits.cpu_ms`), and what a tick may cost in statements. The totals must
 // fit a day's bounds; lists give way to them.
-const TICK_STATEMENT_LIMIT = 200;
-const DAY_STATEMENT_LIMIT = 150;
+const TICK_STATEMENT_LIMIT = 350;
+const DAY_STATEMENT_LIMIT = 300;
 /** Once the days a tick has closed have read this many rows, its next day waits for the next tick. */
 export const TICK_ROWS = 30_000;
 const DAY_ROW_LIMIT = 300_000;
@@ -223,7 +223,7 @@ export interface DaySink {
   /** One academy's figures. */
   total(row: Row): void;
   row(list: ListName, row: Row): void;
-  /** The list of `id` is not given whole: `views` counts all of it. Never said of devices. */
+  /** The list of `id` is not given whole: `views` counts all of it. */
   partial(list: ListName, id: string, views: number): void;
 }
 
@@ -240,7 +240,7 @@ export function canStartDay({ statements, rows }: Spent): boolean {
 }
 
 interface DayReader {
-  /** Answers with `undefined`, and asks nothing, once the day's bounds are spent, less what is `reserved`. */
+  /** Answers with `undefined`, and asks nothing, once the day's bounds are spent, less `reserved` lists read alone. */
   ask: (sql: string, reserved?: number) => Promise<Row[] | undefined>;
   source: string;
   day: string;
@@ -252,58 +252,62 @@ function take({ sink }: DayReader, name: ListName, rows: readonly Row[]): void {
 }
 
 /**
- * Reads the shares whole, several to a statement: devices first, since there are only a few to an academy and their
- * list is never cut, then those with the fewest rows. Returns the shares it did not get to, or that outgrew their count.
+ * Reads groups whole: devices first, since there are only a few to an academy, then those that begin with the fewest
+ * rows. Returns the groups it did not get to without touching what is `reserved`, or that outgrew their count.
  */
-async function readGroups(reader: DayReader, shares: readonly Share[][]): Promise<Share[]> {
+async function readGroups(reader: DayReader, groups: readonly Share[][], reserved: number): Promise<Share[][]> {
   // By its first share, the lightest: a group may well end in a heavy one.
   const order = ([share]: readonly Share[]) => (share!.list === "devices" ? 0 : share!.rows);
-  const pending = shares.flatMap(groupsOf).sort((a, b) => order(b) - order(a));
-  const unread: Share[] = [];
+  const pending = [...groups].sort((a, b) => order(b) - order(a));
+  const refused: Share[][] = [];
   for (let group = pending.pop(); group !== undefined; group = pending.pop()) {
     const { list } = group[0]!;
     const ids = group.map((share) => share.id);
-    const rows = await reader.ask(listSql(reader.source, list, reader.day, { ids }, ROW_LIMIT), ALONE_RESERVED);
+    const rows = await reader.ask(
+      listSql(reader.source, list, reader.day, { ids }, ROW_LIMIT),
+      list === "devices" ? 0 : reserved,
+    );
     if (rows !== undefined && rows.length < ROW_LIMIT) {
       take(reader, list, rows);
     } else if (rows === undefined || group.length === 1) {
-      unread.push(...group);
+      refused.push(group);
     } else {
       // Rows arrived since the count.
       const middle = Math.ceil(group.length / 2);
       pending.push(group.slice(middle), group.slice(0, middle));
     }
   }
-  return unread;
+  return refused;
 }
 
-/**
- * Reads the top rows of each share, those with the fewest rows first, as far as the day goes. The rest keep what the
- * list's first answer held of them, which is their largest rows too. Returns how many those are.
- */
-async function readAlone(
-  reader: DayReader,
-  shares: readonly Share[],
-  firstAnswers: ReadonlyMap<ListName, readonly Row[]>,
-): Promise<number> {
+/** Reads the top rows of each share, one to a statement, as far as the day goes. Returns the shares it did not get to. */
+async function readAlone(reader: DayReader, shares: readonly Share[]): Promise<Share[]> {
   const { ask, source, day, sink } = reader;
-  const unread = new Map<ListName, Set<string>>();
-  let count = 0;
-  for (const { list, id, views } of [...shares].sort((a, b) => a.rows - b.rows)) {
-    if (list === "devices") throw new Error("The day's devices are more than one close may read");
+  const refused: Share[] = [];
+  for (const share of shares) {
+    const { list, id, views } = share;
     const top = await ask(listSql(source, list, day, { ids: [id] }, ALONE_ROWS));
     if (top === undefined) {
-      unread.set(list, (unread.get(list) ?? new Set()).add(id));
-      count += 1;
-    } else {
-      take(reader, list, top);
+      refused.push(share);
+      continue;
     }
-    if (top === undefined || top.length === ALONE_ROWS) sink.partial(list, id, views);
+    if (top.length === ALONE_ROWS) sink.partial(list, id, views);
+    take(reader, list, top);
   }
-  for (const [list, ids] of unread) {
-    take(reader, list, firstAnswers.get(list)!.filter((row) => ids.has(String(row.index1))));
+  return refused;
+}
+
+/** Gives each share the rows its list's first answer held of it, which are its largest. */
+function takeFirstAnswers(reader: DayReader, shares: readonly Share[], firstAnswers: ReadonlyMap<ListName, Row[]>) {
+  for (const [list, rows] of firstAnswers) {
+    const ids = new Set<unknown>();
+    for (const share of shares) {
+      if (share.list !== list) continue;
+      ids.add(share.id);
+      reader.sink.partial(list, share.id, share.views);
+    }
+    take(reader, list, rows.filter((row) => ids.has(row.index1)));
   }
-  return count;
 }
 
 function textLength(rows: readonly Row[]): number {
@@ -332,10 +336,12 @@ export async function readDay(env: Env, day: string, spent: Spent, sink: DaySink
   const rowLimit = spent.rows + DAY_ROW_LIMIT;
   let characters = 0;
   const ask: DayReader["ask"] = async (sql, reserved = 0) => {
+    // The answer itself may be a full one, which must not eat into the reserve.
+    const reservedRows = reserved === 0 ? 0 : reserved * ALONE_ROWS + ROW_LIMIT;
     if (
       spent.statements >= statementLimit - reserved ||
-      spent.rows >= rowLimit - reserved * ALONE_ROWS ||
-      characters >= DAY_TEXT_LIMIT - reserved * ALONE_ROWS * PATH_CUT
+      spent.rows >= rowLimit - reservedRows ||
+      characters >= DAY_TEXT_LIMIT - reservedRows * PATH_CUT
     ) {
       return undefined;
     }
@@ -355,9 +361,10 @@ export async function readDay(env: Env, day: string, spent: Spent, sink: DaySink
   for (const row of await readByAcademy(read, (academies) => totalsSql(source, day, academies))) sink.total(row);
   // A list that fits one answer is done; of the others, every academy's share is counted before any is read.
   const firstAnswers = new Map<ListName, Row[]>();
-  const grouped: Share[][] = [];
+  const groups: Share[][] = [];
   const alone: Share[] = [];
-  for (const name of Object.keys(LISTS) as ListName[]) {
+  const names = Object.keys(LISTS) as ListName[];
+  for (const name of names) {
     const first = await read(listSql(source, name, day, {}, ROW_LIMIT));
     if (first.length < ROW_LIMIT) {
       take(reader, name, first);
@@ -365,9 +372,19 @@ export async function readDay(env: Env, day: string, spent: Spent, sink: DaySink
     }
     firstAnswers.set(name, first);
     const shares = await readShares(read, source, name, day);
-    grouped.push(shares.filter((share) => share.rows <= ALONE_ABOVE));
+    groups.push(...groupsOf(shares.filter((share) => share.rows <= ALONE_ABOVE)));
     alone.push(...shares.filter((share) => share.rows > ALONE_ABOVE));
   }
-  alone.push(...(await readGroups(reader, grouped)));
-  return { unread: await readAlone(reader, alone, firstAnswers) };
+
+  const refused = await readGroups(reader, groups, ALONE_RESERVED);
+  // Of a refused group, only the academies whose list is longer than what is taken of it are worth a statement each.
+  const isShort = (share: Share) => share.rows <= ALONE_ROWS;
+  alone.push(...refused.flatMap((group) => group.filter((share) => !isShort(share))));
+  // List by list, pages first, so one academy's second flooded list never comes before another's pages.
+  alone.sort((a, b) => names.indexOf(a.list) - names.indexOf(b.list) || a.rows - b.rows);
+  const unread = await readAlone(reader, alone);
+  const short = refused.map((group) => group.filter(isShort)).filter((group) => group.length > 0);
+  unread.push(...(await readGroups(reader, short, 0)).flat());
+  takeFirstAnswers(reader, unread, firstAnswers);
+  return { unread: unread.length };
 }

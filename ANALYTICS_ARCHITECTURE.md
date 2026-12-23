@@ -325,23 +325,24 @@ that counts each academy's views in that list and the distinct values of each co
 as the product of those values, and as its views. The list is then read again, by academy:
 
 1. Academies with at most 2,000 rows, several to a statement (up to 9,000 rows), those with the fewest rows first across
-   all lists. Devices go before everything: there are only three to an academy, and their list is never cut.
-2. The longer ones alone, for their top 500 rows, again those with the fewest rows first. At least 60 statements a day
-   are kept for these.
+   all lists. Devices go before everything: an academy has only a few.
+2. The longer ones, and those step 1 had no room for, one to a statement for their top 200 rows: all pages first, then the
+   next list, and within a list those with the fewest rows first. What 100 of these can cost is kept back from step 1.
 3. Whoever the day's bounds do not reach keeps the rows the first answer held of them, which are their largest too.
 
-So a flood costs the flooded academies detail, never a quiet one. Rows are handed on as they arrive: a list is trimmed to
-what is stored.
+So one flooded academy, or dozens, cost no other its history. Only when more than a hundred academies have a list flooded
+on the same day can another academy with a long list be left with step 3. Its totals stay exact and the list is marked.
+Rows are handed on as they arrive: a list is trimmed to what is stored.
 
 A list that was not read whole is named in the academy's `partial`, and its `other` counts every row not held. The
 number of lists left at step 3 is logged (`analytics_rollup_lists_shortened`).
 
-**Bounds.** A day may use 150 statements, 300,000 rows and 60 million characters of text (one answer may pass the last
+**Bounds.** A day may use 300 statements, 300,000 rows and 60 million characters of text (one answer may pass the last
 two). Lists give way to them; only totals that do not fit, or a refused statement, keep a day open. A run uses at most
-200 statements and starts a day only when it can give it all of its bounds.
+350 statements and starts a day only when it can give it all of its bounds.
 
 **CPU.** Production allows 500 ms an invocation. Measured with a fake binding on a development machine, not on Workers: a
-day of today's size takes a few milliseconds, and days at the bounds up to about 320 ms (2,000 academies with 100 pages
+day of today's size takes a few milliseconds, and days at the bounds up to about 250 ms (2,000 academies with 100 pages
 and 50 places each). Such a day passes the bounds, so some of its lists are `partial`; before the fleet grows that large,
 raise `limits.cpu_ms` and the bounds together.
 
