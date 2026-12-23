@@ -4,6 +4,7 @@
 
 import type { Env } from "@/env.ts";
 import { isBot } from "@/lib/bot-filter.ts";
+import { dayOf } from "@/lib/day.ts";
 import { generateVisitorHash } from "@/lib/fingerprint.ts";
 import { EVENT_TYPES, type EventType } from "@/lib/schema.ts";
 import { cleanReferrer, parseDeviceType } from "@/lib/ua-parser.ts";
@@ -114,14 +115,13 @@ export async function trackEvents(
 
   // Privacy-safe visitor hash for unique visitor aggregation.
   // Uses a dedicated secret (separate from AUTH_TOKEN for defense in depth),
-  // scoped to the tenant and bucketed by UTC day so identities cannot be
+  // scoped to the tenant and bucketed by Riyadh day so identities cannot be
   // correlated across tenants and rotate daily (see fingerprint.ts).
-  const dayBucket = new Date().toISOString().slice(0, 10); // UTC "YYYY-MM-DD"
   const visitorHash = await generateVisitorHash(
     tenantId,
     ip,
     userAgent,
-    dayBucket,
+    dayOf(Date.now()),
     fingerprintSecret,
   );
 

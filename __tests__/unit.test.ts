@@ -158,7 +158,7 @@ describe("generateVisitorHash", () => {
     expect(a).not.toBe(b);
   });
 
-  it("rotates daily: same visitor differs across UTC days", async () => {
+  it("rotates daily: same visitor differs across days", async () => {
     const a = await generateVisitorHash("tenant", "1.2.3.4", "Mozilla/5.0", "2026-01-01", "secret");
     const b = await generateVisitorHash("tenant", "1.2.3.4", "Mozilla/5.0", "2026-01-02", "secret");
     expect(a).not.toBe(b);

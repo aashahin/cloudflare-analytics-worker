@@ -3,7 +3,7 @@
 // SHA-256(tenantId + IP + UA + dayBucket + secret) → no cookies or client-side
 // identifiers.
 //
-// The hash is scoped to the tenant and rotates every UTC day:
+// The hash is scoped to the tenant and rotates every Riyadh day (day.ts):
 //   - tenantId  → the same visitor yields a *different* hash per tenant, so
 //     blob3 values cannot be joined across tenants to track one person across
 //     unrelated sites (all tenants share one Analytics Engine dataset).
@@ -16,7 +16,7 @@ const encoder = new TextEncoder();
  * Generate a privacy-safe, tenant-scoped, daily-rotating visitor hash for
  * unique visitor aggregation. Uses Web Crypto API (available in all Workers).
  *
- * @param dayBucket - Coarse UTC date string (e.g. "2026-07-13") so the hash
+ * @param dayBucket - Coarse Riyadh date string (e.g. "2026-07-13") so the hash
  *                    rotates daily. Passed in by the caller to keep this
  *                    function pure and deterministic for testing.
  */
