@@ -114,12 +114,12 @@
       ],
       "analytics": { "binding": "ANALYTICS_SQL" },
       "triggers": { "crons": ["*/10 * * * *"] },
-      // The all-zero id is filled in when the database is created; see the top level.
+      // Created 2026-12-23 in Western Europe, beside the other sandbox databases.
       "d1_databases": [
         {
           "binding": "ROLLUPS_DB",
           "database_name": "manhali-analytics-sandbox",
-          "database_id": "00000000-0000-0000-0000-000000000000",
+          "database_id": "8d5b28be-f698-40b7-a83b-6372f3162b63",
           "migrations_dir": "migrations"
         }
       ],
