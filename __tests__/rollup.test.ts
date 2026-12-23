@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, jest, setSystemTime } from
 
 import type { Env } from "../src/env.ts";
 import worker from "../src/index.ts";
+import { createScopedToken } from "../src/lib/auth.ts";
 import { encodeDayBreakdowns, parseDayBreakdowns, truncatePath } from "../src/lib/day-breakdowns.ts";
 import { dayOf, dayStart, monthsBefore } from "../src/lib/day.ts";
 import { trackEvents } from "../src/lib/ingest.ts";
@@ -678,6 +679,115 @@ describe("an erased academy", () => {
     await runRollupTick(fixture.env);
 
     expect(stored(fixture).map((row) => row.tenant_id)).toEqual(["kept"]);
+  });
+});
+
+describe("erasing an academy's history", () => {
+  const ADMIN = "admin-secret";
+  const PREVIOUS = "previous-admin-secret";
+
+  function send(
+    fixture: Fixture,
+    { query = "?tenant_id=gone", token = ADMIN, method = "DELETE" } = {},
+    env: Partial<Env> = {},
+  ): Promise<Response> {
+    return worker.fetch(
+      new Request(`https://analytics.example.com/api/admin/rollups${query}`, {
+        method,
+        headers: { Authorization: `Bearer ${token}` },
+      }),
+      { ...fixture.env, AUTH_TOKEN: ADMIN, AUTH_TOKEN_PREVIOUS: PREVIOUS, ...env },
+    );
+  }
+
+  /** Two days of `gone` and one of `kept`. */
+  function history(): Fixture {
+    const fixture = setup();
+    const day = fixture.d1.db.query(
+      "INSERT INTO day_rollups (tenant_id, day, views, visitors, time_sum, time_count, computed_at, breakdowns) VALUES (?1, ?2, 1, 1, 0, 0, 0, '{}')",
+    );
+    day.run("gone", "2026-12-20");
+    day.run("gone", "2026-12-21");
+    day.run("kept", "2026-12-21");
+    return fixture;
+  }
+
+  const tenantsStored = (fixture: Fixture): string[] => stored(fixture).map((row) => row.tenant_id);
+  const marks = ({ d1 }: Fixture) =>
+    d1.rows<{ tenant_id: string; erased_at: number }>("SELECT tenant_id, erased_at FROM erased_tenants");
+
+  it("deletes the academy's days, marks it and says how many went, however often it is asked", async () => {
+    const fixture = history();
+
+    const first = await send(fixture);
+
+    expect(first.status).toBe(200);
+    expect(first.headers.get("Cache-Control")).toBe("no-store");
+    expect(await first.json()).toEqual({ tenantId: "gone", deletedRows: 2 });
+    expect(tenantsStored(fixture)).toEqual(["kept"]);
+    expect(marks(fixture)).toEqual([{ tenant_id: "gone", erased_at: NOW }]);
+
+    setSystemTime(new Date(NOW + DAY_MS));
+    const again = await send(fixture);
+
+    expect(again.status).toBe(200);
+    expect(await again.json()).toEqual({ tenantId: "gone", deletedRows: 0 });
+    // The mark is kept for its full time from the last request.
+    expect(marks(fixture)).toEqual([{ tenant_id: "gone", erased_at: NOW + DAY_MS }]);
+  });
+
+  it("marks an academy that has no history yet, so the backfill never writes it", async () => {
+    const fixture = setup();
+    onlyOpen(fixture, [YESTERDAY]);
+    fixture.data.add([...events("gone", 2), ...events("kept", 1)]);
+
+    expect((await send(fixture)).status).toBe(200);
+    await runRollupTick(fixture.env);
+
+    expect(tenantsStored(fixture)).toEqual(["kept"]);
+  });
+
+  it("takes the current admin token only", async () => {
+    const fixture = history();
+    const scoped = await createScopedToken(ADMIN, "gone", 3600);
+
+    expect((await send(fixture, { token: scoped })).status).toBe(403);
+    expect((await send(fixture, { token: PREVIOUS })).status).toBe(403);
+    expect(tenantsStored(fixture)).toEqual(["gone", "gone", "kept"]);
+    expect(marks(fixture)).toEqual([]);
+  });
+
+  it("answers 400 to a missing or invalid id and 405 to another method", async () => {
+    const fixture = history();
+
+    for (const query of ["", "?tenant_id=", "?tenant_id=a%27%20OR%201", `?tenant_id=${"a".repeat(65)}`]) {
+      expect((await send(fixture, { query })).status).toBe(400);
+    }
+    for (const method of ["GET", "POST", "PUT"]) {
+      const response = await send(fixture, { method });
+      expect(response.status).toBe(405);
+      expect(response.headers.get("Allow")).toBe("DELETE");
+    }
+    expect(tenantsStored(fixture)).toEqual(["gone", "gone", "kept"]);
+    expect(marks(fixture)).toEqual([]);
+  });
+
+  it("is never a success without the database", async () => {
+    const response = await send(history(), {}, { ROLLUPS_DB: undefined });
+
+    expect(response.status).toBe(500);
+  });
+
+  it("is never a success when D1 fails, and the mark and the delete stand or fall together", async () => {
+    const fixture = history();
+    fixture.d1.fail = (sql) => sql.startsWith("DELETE FROM day_rollups");
+
+    const response = await send(fixture);
+
+    expect(response.status).toBe(500);
+    expect(tenantsStored(fixture)).toEqual(["gone", "gone", "kept"]);
+    expect(marks(fixture)).toEqual([]);
+    expect(logged.some((line) => line.includes("/api/admin/rollups"))).toBe(true);
   });
 });
 

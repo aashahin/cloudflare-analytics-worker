@@ -14,7 +14,7 @@ export interface Env {
   // KV namespace for domain allowlist
   DOMAINS_KV: KVNamespace;
 
-  /** D1 daily rollups (`d1_databases` in wrangler.jsonc), written by the cron. Every tick fails while it is absent. */
+  /** D1 daily rollups (`d1_databases` in wrangler.jsonc), written by the cron. Every tick and erasure fails while it is absent. */
   ROLLUPS_DB?: D1Database;
 
   /**

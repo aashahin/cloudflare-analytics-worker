@@ -4,8 +4,8 @@
 // Data flow:
 //   1. Ingestion: writeDataPoint() → Analytics Engine (90-day retention)
 //   2. Live queries: ANALYTICS_SQL binding → Analytics Engine
-//   3. History: a cron closes each Riyadh day into D1 (`ROLLUPS_DB`). Write only,
-//      no answer reads it.
+//   3. History: a cron closes each Riyadh day into D1 (`ROLLUPS_DB`). No answer
+//      reads it; an admin route erases one academy's.
 
 import { WorkerEntrypoint } from "cloudflare:workers";
 
@@ -193,7 +193,8 @@ export default {
         if (auth.tenantScope || auth.credential === "previous") {
           return forbidden(request, "Admin access requires the current admin token");
         }
-        return handleAdminRoutes(request, env, url, method);
+        // Awaited, so a failed write is logged and answered like any other failure.
+        return await handleAdminRoutes(request, env, url, method);
       }
 
       // ── Analytics Query Routes ─────────────────────────────────────────────

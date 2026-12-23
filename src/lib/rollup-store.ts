@@ -87,3 +87,20 @@ export async function removeExpired(db: D1Database, firstKeptDay: string, marksS
     db.prepare("DELETE FROM erased_tenants WHERE erased_at < ?1").bind(marksSince),
   ]);
 }
+
+/**
+ * Deletes an academy's days and marks it, in one batch, so no close writes it
+ * back from the raw rows that outlive it. Returns the days deleted; asking again
+ * only renews the mark.
+ */
+export async function eraseTenant(db: D1Database, tenantId: string, at: number): Promise<number> {
+  const [, deleted] = await db.batch([
+    db
+      .prepare(
+        "INSERT INTO erased_tenants (tenant_id, erased_at) VALUES (?1, ?2) ON CONFLICT (tenant_id) DO UPDATE SET erased_at = excluded.erased_at",
+      )
+      .bind(tenantId, at),
+    db.prepare("DELETE FROM day_rollups WHERE tenant_id = ?1 RETURNING day").bind(tenantId),
+  ]);
+  return deleted!.results.length;
+}

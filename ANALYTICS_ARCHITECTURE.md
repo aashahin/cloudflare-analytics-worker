@@ -58,6 +58,7 @@ The storage model is intentionally small:
 1. Admin callers use the admin `AUTH_TOKEN`.
 2. `/api/admin/domains` reads or updates the KV allowlist.
 3. `/api/admin/token` mints a tenant-scoped HMAC token without storing anything in KV.
+4. `/api/admin/rollups` erases a deleted academy's daily history from D1.
 
 ---
 
@@ -88,6 +89,7 @@ All query routes require `tenant_id`; `/api/realtime` takes no other filter.
 - `POST /api/admin/domains?tenant_id=...`
 - `DELETE /api/admin/domains?tenant_id=...`
 - `POST /api/admin/token`
+- `DELETE /api/admin/rollups?tenant_id=...`
 
 Scoped tenant tokens are allowed on query routes and rejected on admin routes.
 
@@ -323,6 +325,10 @@ day listed in `closed_days`. `breakdowns` is versioned JSON of at most 32 KiB (`
 pages, 50 referrers, 50 places and 50 events, and every device type; the rest is added up in `other`. `erased_tenants`
 lists deleted academies, which the write statement itself leaves out. No visitor hash is stored.
 
+**Erasure.** `DELETE /api/admin/rollups?tenant_id=...` (the current admin token) marks the academy in `erased_tenants`
+and deletes its days in one batch, then answers `200` with `deletedRows`. Asking again deletes nothing and renews the
+mark. The platform's academy deletion waits for that `200`, so a missing binding or a D1 failure answers `500`.
+
 **Writes** are upserts in D1 batches, and `closed_days` is written after the last one, so a repeated, interrupted or
 overlapping run ends in the same rows. After yesterday closes, days older than 25 months and erasure marks older than
 120 days are deleted.
@@ -441,13 +447,13 @@ src/
 │   ├── query.ts          Analytics Engine SQL query functions
 │   ├── rollup.ts         The cron run: which days to close, and the late signal
 │   ├── rollup-read.ts    A day's statements and their split at the row limit
-│   ├── rollup-store.ts   D1 writes and retention
+│   ├── rollup-store.ts   D1 writes, erasure and retention
 │   ├── schema.ts         Blob/double slot mapping and response types
 │   ├── tenant.ts         Tenant resolution and domain cache
 │   ├── ua-parser.ts      Device and referrer parsing
 │   └── utils.ts          Shared validation and sanitization helpers
 ├── routes/
-│   └── admin.ts          Domain management and scoped-token minting
+│   └── admin.ts          Domain management, scoped-token minting and history erasure
 └── tracker/
    └── script.ts         Parameterized tracker script generator
 ```

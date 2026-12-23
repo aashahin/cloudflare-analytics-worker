@@ -1,6 +1,6 @@
 // ─── Admin API Routes ────────────────────────────────────────────────────────
 // Handles all /api/admin/* routes. Requires admin token (not scoped tokens).
-// Includes domain management and token generation.
+// Includes domain management, token generation and history erasure.
 
 import type { Env } from "@/env.ts";
 import { createScopedToken } from "@/lib/auth.ts";
@@ -10,6 +10,7 @@ import {
   privateCorsHeaders,
   privateJsonResponse,
 } from "@/lib/cors.ts";
+import { eraseTenant } from "@/lib/rollup-store.ts";
 import {
   getDomainKV,
   invalidateDomainCache,
@@ -34,6 +35,10 @@ export async function handleAdminRoutes(
 
   if (pathname === "/api/admin/domains") {
     return handleAdminDomains(request, env, url);
+  }
+
+  if (pathname === "/api/admin/rollups") {
+    return handleAdminRollups(request, env, url);
   }
 
   // Generate a tenant-scoped HMAC token (no KV lookup needed for verification)
@@ -62,6 +67,29 @@ export async function handleAdminRoutes(
   }
 
   return privateJsonResponse(request, { error: "Not Found" }, 404);
+}
+
+// ─── Admin: History Erasure ──────────────────────────────────────────────────
+
+/**
+ * Erases an academy's daily history. The academy's deletion waits for the 200,
+ * so a missing binding or a failed write throws and is answered 500.
+ */
+async function handleAdminRollups(
+  request: Request,
+  env: Env,
+  url: URL,
+): Promise<Response> {
+  if (request.method !== "DELETE") {
+    return methodNotAllowed(privateCorsHeaders(request), "DELETE");
+  }
+  const tenantId = url.searchParams.get("tenant_id");
+  if (!tenantId || !SAFE_TENANT_ID.test(tenantId)) {
+    return badRequest(request, "Missing or invalid tenant_id");
+  }
+  if (!env.ROLLUPS_DB) throw new Error("The ROLLUPS_DB binding is not configured");
+  const deletedRows = await eraseTenant(env.ROLLUPS_DB, tenantId, Date.now());
+  return privateJsonResponse(request, { tenantId, deletedRows });
 }
 
 // ─── Admin: Domain Management ────────────────────────────────────────────────

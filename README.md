@@ -13,6 +13,7 @@ Backend ── POST /api/collect (Bearer + tid) ────→ Analytics Worker
 
 Dashboard ── GET /api/* (admin/scoped token) ───→ Worker ── ANALYTICS_SQL ──→ Analytics Engine
 Admin ── /api/admin/domains , /api/admin/token ─→ Worker ── KV / HMAC ─→ DOMAINS_KV
+Backend ── DELETE /api/admin/rollups ─────────────→ Worker ───────────────→ ROLLUPS_DB
 
 Cron (every 10 min) ─────────────────────────────→ Worker ── ANALYTICS_SQL ──→ one closed day ──→ ROLLUPS_DB
 ```
@@ -211,6 +212,7 @@ Admin routes require the admin `AUTH_TOKEN`. Scoped tenant tokens are rejected.
 | `POST`   | `/api/admin/domains` | `tenant_id`  | Add domain `{"domain":"example.com"}`    |
 | `DELETE` | `/api/admin/domains` | `tenant_id`  | Remove domain `{"domain":"example.com"}` |
 | `POST`   | `/api/admin/token`   | —            | Create a tenant-scoped HMAC token        |
+| `DELETE` | `/api/admin/rollups` | `tenant_id`  | Erase a deleted academy's daily history  |
 
 ## Collect Payload
 
