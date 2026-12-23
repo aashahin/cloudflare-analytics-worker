@@ -10,6 +10,8 @@
   "scripts": {
     "build:cf:production": "wrangler deploy --dry-run --config wrangler.jsonc --env=\"\" --outdir .wrangler-build/production",
     "build:cf:sandbox": "wrangler deploy --dry-run --config wrangler.jsonc --env sandbox",
+    "db:migrate:production": "wrangler d1 migrations apply manhali-analytics --remote --config wrangler.jsonc --env=\"\"",
+    "db:migrate:sandbox": "wrangler d1 migrations apply manhali-analytics-sandbox --remote --config wrangler.jsonc --env sandbox",
     "dev": "wrangler dev --env sandbox",
     "deploy:production": "bun ../../../scripts/release/cloudflare/production-entrypoint.ts --worker manhali-analytics",
     "deploy:sandbox": "wrangler deploy --config wrangler.jsonc --env sandbox",

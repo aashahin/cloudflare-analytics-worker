@@ -302,9 +302,16 @@ describe("MCR-R24 / MCR-003 analytics query dataset", () => {
     expect(production).toContain('"namespace_id": "1103"');
     expect(production).toContain('"name": "QUERY_RATE_LIMIT_ADMIN"');
     expect(production).toContain('"namespace_id": "1104"');
-    // A legacy Cron Trigger is only removed when the config sets crons = [];
-    // omitting the key leaves any attached trigger in place.
-    expect(production).toContain('"crons": []');
+    // The list is the whole set of Cron Triggers: the rollup's one, which replaces the retired daily one.
+    expect(production).toContain('"triggers": { "crons": ["*/10 * * * *"] }');
+    expect(sandbox).toContain('"triggers": { "crons": ["*/10 * * * *"] }');
+    // One rollup database per environment, never shared, and always named with an id so no deploy creates one.
+    expect(production).toContain('"binding": "ROLLUPS_DB"');
+    expect(production).toContain('"database_name": "manhali-analytics",');
+    expect(production).toMatch(/"database_id": "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"/);
+    expect(sandbox).toContain('"binding": "ROLLUPS_DB"');
+    expect(sandbox).toContain('"database_name": "manhali-analytics-sandbox",');
+    expect(sandbox).toMatch(/"database_id": "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"/);
     expect(sandbox).toContain('"head_sampling_rate": 0.1');
     expect(sandbox).toMatch(/"logs": \{[^}]*"head_sampling_rate": 0\.1/);
     expect(sandbox).toContain('"invocation_logs": false');

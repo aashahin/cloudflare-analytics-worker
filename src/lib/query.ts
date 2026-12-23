@@ -75,7 +75,7 @@ export function resolveAnalyticsDataset(env: Env): string {
 }
 
 /** The FROM source of a statement. */
-function datasetSource(env: Env): string {
+export function datasetSource(env: Env): string {
   return `events.analyticsEngine."${resolveAnalyticsDataset(env)}"`;
 }
 
@@ -173,9 +173,10 @@ export function clearAnalyticsQueryCache(): void {
 
 /**
  * One query through the binding, with a hard ceiling: the binding takes no
- * signal, so a stalled call is raced against a timer.
+ * signal, so a stalled call is raced against a timer. Also the transport of the
+ * daily rollup (`rollup-read.ts`), which keeps none of the caches below.
  */
-async function fetchAnalyticsEngine(
+export async function fetchAnalyticsEngine(
   binding: AnalyticsSQLBinding,
   sql: string,
 ): Promise<AnalyticsEngineResponse> {

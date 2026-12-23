@@ -1,0 +1,799 @@
+// The daily rollup: which days a tick closes, what a closed day stores, and what happens when the source, D1 or an
+// erasure gets in the way. The statements run for real on SQLite (fake-analytics-dataset.ts) and the writes run the
+// real migration (fake-d1.ts).
+
+import { afterEach, beforeEach, describe, expect, it, jest, setSystemTime } from "bun:test";
+
+import type { Env } from "../src/env.ts";
+import worker from "../src/index.ts";
+import { encodeDayBreakdowns, parseDayBreakdowns, truncatePath } from "../src/lib/day-breakdowns.ts";
+import { dayOf, dayStart, monthsBefore } from "../src/lib/day.ts";
+import { trackEvents } from "../src/lib/ingest.ts";
+import { clearAnalyticsQueryCache } from "../src/lib/query.ts";
+import { hashCacheKey } from "../src/lib/query-cache.ts";
+import { candidateDays, runRollupTick } from "../src/lib/rollup.ts";
+import { fakeDataset, type RawEvent } from "./fake-analytics-dataset.ts";
+import { fakeAnalyticsSql, refusing, sqlFailure, type AnalyticsRow } from "./fake-analytics-sql.ts";
+import { fakeD1 } from "./fake-d1.ts";
+
+/** 04:00 in Riyadh on 23 December: yesterday ended four hours ago. */
+const NOW = Date.parse("2026-12-23T01:00:00.000Z");
+const YESTERDAY = "2026-12-22";
+/** Noon in Riyadh, yesterday. */
+const IN_DAY = "2026-12-22T09:00:00Z";
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+const originalConsole = { log: console.log, warn: console.warn, error: console.error };
+let logged: string[];
+
+beforeEach(() => {
+  setSystemTime(new Date(NOW));
+  logged = [];
+  const capture = (line: unknown) => void logged.push(String(line));
+  console.log = capture;
+  console.warn = capture;
+  console.error = capture;
+  clearAnalyticsQueryCache();
+});
+
+afterEach(() => {
+  setSystemTime();
+  Object.assign(console, originalConsole);
+  clearAnalyticsQueryCache();
+});
+
+function setup(environment = "production", dataset = "manhali_analytics") {
+  const data = fakeDataset(dataset);
+  const sql = fakeAnalyticsSql((statement) => data.answer(statement));
+  const d1 = fakeD1();
+  const points: AnalyticsEngineDataPoint[] = [];
+  const env = {
+    ENVIRONMENT: environment,
+    ANALYTICS_SQL: sql.binding,
+    ROLLUPS_DB: d1.binding,
+    TENANT_ANALYTICS: { writeDataPoint: (point: AnalyticsEngineDataPoint) => void points.push(point) },
+  } as unknown as Env;
+  return { data, sql, d1, points, env };
+}
+
+type Fixture = ReturnType<typeof setup>;
+
+/** Marks every candidate day closed but the named ones. */
+function onlyOpen({ d1 }: Fixture, open: readonly string[], now = NOW): void {
+  const insert = d1.db.query("INSERT INTO closed_days (day, closed_at) VALUES (?1, 0)");
+  for (const day of candidateDays(now)) if (!open.includes(day)) insert.run(day);
+}
+
+/** The days the ticks under test closed. */
+const closedDays = ({ d1 }: Fixture): string[] =>
+  d1.rows<{ day: string }>("SELECT day FROM closed_days WHERE closed_at > 0 ORDER BY day").map((row) => row.day);
+
+interface StoredRow {
+  tenant_id: string;
+  day: string;
+  views: number;
+  visitors: number;
+  time_sum: number;
+  time_count: number;
+  refresh_until: number | null;
+  breakdowns: string;
+}
+
+const stored = ({ d1 }: Fixture): StoredRow[] =>
+  d1.rows<StoredRow>(
+    "SELECT tenant_id, day, views, visitors, time_sum, time_count, refresh_until, breakdowns FROM day_rollups ORDER BY tenant_id, day",
+  );
+
+const rowOf = (fixture: Fixture, tenant: string): StoredRow => {
+  const row = stored(fixture).find((candidate) => candidate.tenant_id === tenant);
+  if (row === undefined) throw new Error(`no row for ${tenant}`);
+  return row;
+};
+
+const signals = ({ points }: Fixture): string[] => points.map((point) => `${point.blobs![1]}:${point.blobs![2]}`);
+
+const events = (tenant: string, count: number, event: (index: number) => Partial<RawEvent> = () => ({})): RawEvent[] =>
+  Array.from({ length: count }, (_, index) => ({ tenant, at: IN_DAY, ...event(index) }));
+
+/** Which day a statement reads: the Riyadh day its lower bound begins. */
+const dayRead = (statement: string): string => dayOf(Date.parse(/timestamp >= '([^']+)'/.exec(statement)![1]!));
+
+describe("the day", () => {
+  it("is a Riyadh day: it begins at 21:00 UTC", () => {
+    expect(dayOf(Date.parse("2026-12-21T20:59:59.999Z"))).toBe("2026-12-21");
+    expect(dayOf(Date.parse("2026-12-21T21:00:00.000Z"))).toBe("2026-12-22");
+    expect(dayStart("2026-12-22")).toBe(Date.parse("2026-12-21T21:00:00.000Z"));
+    expect(monthsBefore("2026-12-23", 25)).toBe("2024-11-23");
+    expect(monthsBefore("2026-03-31", 25)).toBe("2024-02-29");
+  });
+
+  it("rotates the visitor hash at Riyadh midnight, not at UTC midnight", async () => {
+    const written: AnalyticsEngineDataPoint[] = [];
+    const env = {
+      FINGERPRINT_SECRET: "secret",
+      ANALYTICS: { writeDataPoint: (point: AnalyticsEngineDataPoint) => void written.push(point) },
+    } as unknown as Env;
+    const request = new Request("https://analytics.example.com/api/collect", {
+      headers: { "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Firefox/140.0", "CF-Connecting-IP": "1.2.3.4" },
+    });
+    for (const at of ["2026-12-22T20:59:59Z", "2026-12-22T21:00:00Z", "2026-12-22T23:59:59Z", "2026-12-23T00:00:00Z"]) {
+      setSystemTime(new Date(at));
+      await trackEvents(request, env, [{ tenantId: "a", pagePath: "/" }]);
+    }
+
+    const [before, after, lateUtc, nextUtc] = written.map((point) => point.blobs![2]);
+    expect(before).not.toBe(after);
+    expect(lateUtc).toBe(after);
+    expect(nextUtc).toBe(after);
+  });
+
+  it("can be closed from 30 minutes after its end, and no longer once 89 days old", () => {
+    expect(candidateDays(Date.parse("2026-12-22T21:29:59Z")).at(-1)).toBe("2026-12-21");
+    expect(candidateDays(Date.parse("2026-12-22T21:30:00Z")).at(-1)).toBe("2026-12-22");
+
+    const days = candidateDays(NOW);
+    expect(dayStart(days[0]!)).toBeGreaterThanOrEqual(NOW - 89 * DAY_MS);
+    expect(dayStart(days[0]!) - DAY_MS).toBeLessThan(NOW - 89 * DAY_MS);
+    expect(days.at(-1)).toBe(YESTERDAY);
+    expect(new Set(days).size).toBe(days.length);
+  });
+});
+
+describe("closing a day", () => {
+  it("costs 6 statements and gives each academy its own figures", async () => {
+    const fixture = setup();
+    onlyOpen(fixture, [YESTERDAY]);
+    fixture.data.add([
+      { tenant: "academy_a", at: "2026-12-21T21:00:00Z", path: "/", visitor: "v1", source: "google" },
+      { tenant: "academy_a", at: IN_DAY, path: "/courses", visitor: "v1", referrer: "google.com" },
+      { tenant: "academy_a", at: IN_DAY, path: "/", visitor: "v2", device: "Mobile", country: "EG", city: "Cairo" },
+      { tenant: "academy_a", at: IN_DAY, type: "beacon", seconds: 30, visitor: "v2" },
+      // A visitor seen only by a beacon counts, as in the dashboard's overview.
+      { tenant: "academy_a", at: "2026-12-22T20:59:59Z", type: "beacon", seconds: 12.5, visitor: "v3" },
+      { tenant: "academy_a", at: IN_DAY, type: "event", name: "signup", visitor: "v1" },
+      // The day before and the day after.
+      { tenant: "academy_a", at: "2026-12-21T20:59:59Z", visitor: "v9" },
+      { tenant: "academy_a", at: "2026-12-22T21:00:00Z", visitor: "v9" },
+      { tenant: "academy_b", at: IN_DAY, path: "/", visitor: "v1" },
+      { tenant: "only_events", at: IN_DAY, type: "event", name: "download", visitor: "v5" },
+    ]);
+
+    await runRollupTick(fixture.env);
+
+    expect(fixture.sql.sql).toHaveLength(6);
+    for (const statement of fixture.sql.sql) {
+      expect(statement).toContain('FROM events.analyticsEngine."manhali_analytics"');
+      expect(statement).toContain("timestamp >= '2026-12-21T21:00:00Z' AND timestamp < '2026-12-22T21:00:00Z'");
+    }
+    expect(stored(fixture).map((row) => row.tenant_id)).toEqual(["academy_a", "academy_b", "only_events"]);
+    const a = rowOf(fixture, "academy_a");
+    expect(a).toMatchObject({ day: YESTERDAY, views: 3, visitors: 3, time_sum: 42.5, time_count: 2 });
+    expect(a.refresh_until).toBeNull();
+    expect(parseDayBreakdowns(a.breakdowns)).toEqual({
+      v: 1,
+      pages: [["/", 2, 2], ["/courses", 1, 1]],
+      referrers: [["", "google", "", "", 1], ["google.com", "", "", "", 1]],
+      geo: [["SA", "Riyadh", 2, 1], ["EG", "Cairo", 1, 1]],
+      devices: [["Desktop", 2, 1], ["Mobile", 1, 1]],
+      events: [["signup", 1, 1]],
+      other: { pages: 0, referrers: 0, geo: 0, events: 0 },
+    });
+    expect(rowOf(fixture, "academy_b")).toMatchObject({ views: 1, visitors: 1, time_sum: 0, time_count: 0 });
+    const eventOnly = rowOf(fixture, "only_events");
+    expect(eventOnly).toMatchObject({ views: 0, visitors: 0, time_sum: 0, time_count: 0 });
+    expect(parseDayBreakdowns(eventOnly.breakdowns).events).toEqual([["download", 1, 1]]);
+    expect(closedDays(fixture)).toEqual([YESTERDAY]);
+    expect(signals(fixture)).toEqual([]);
+
+    const line = JSON.parse(logged.find((entry) => entry.includes("analytics_rollup_day_closed"))!);
+    expect(line).toMatchObject({ day: YESTERDAY, academies: 3, statements: 6 });
+    expect(line.durationMs).toBeGreaterThanOrEqual(0);
+    expect(logged.join("\n")).not.toMatch(/academy_|only_events/);
+  });
+
+  it("reads the sandbox dataset in the sandbox", async () => {
+    const fixture = setup("staging", "manhali_analytics_sandbox");
+    onlyOpen(fixture, [YESTERDAY]);
+    fixture.data.add([{ tenant: "a", at: IN_DAY }]);
+
+    await runRollupTick(fixture.env);
+
+    for (const statement of fixture.sql.sql) expect(statement).toContain('"manhali_analytics_sandbox"');
+    expect(stored(fixture)).toHaveLength(1);
+  });
+
+  it("records a day with no visits as closed, with no row", async () => {
+    const fixture = setup();
+    onlyOpen(fixture, [YESTERDAY]);
+
+    await runRollupTick(fixture.env);
+
+    expect(closedDays(fixture)).toEqual([YESTERDAY]);
+    expect(stored(fixture)).toEqual([]);
+    expect(fixture.d1.batches).toBeLessThanOrEqual(1);
+  });
+
+  it("skips a row under an unsafe academy id and logs it without the id", async () => {
+    const fixture = setup();
+    onlyOpen(fixture, [YESTERDAY]);
+    fixture.data.add([
+      { tenant: "bad id'\\", at: IN_DAY },
+      { tenant: "good", at: IN_DAY },
+    ]);
+
+    await runRollupTick(fixture.env);
+
+    expect(stored(fixture).map((row) => row.tenant_id)).toEqual(["good"]);
+    expect(logged.some((line) => line.includes("analytics_rollup_rows_skipped"))).toBe(true);
+    expect(logged.join("\n")).not.toContain("bad id");
+  });
+
+  it("ends in the same rows when a day is closed again", async () => {
+    const fixture = setup();
+    onlyOpen(fixture, [YESTERDAY]);
+    fixture.data.add(events("a", 3, (index) => ({ path: `/${index}`, visitor: `v${index}` })));
+    await runRollupTick(fixture.env);
+    const first = stored(fixture);
+
+    fixture.d1.db.run(`DELETE FROM closed_days WHERE day = '${YESTERDAY}'`);
+    await runRollupTick(fixture.env);
+
+    expect(stored(fixture)).toEqual(first);
+    expect(closedDays(fixture)).toEqual([YESTERDAY]);
+  });
+
+  it("is not closed when interrupted between batches, and resumes to the same rows", async () => {
+    const academies = Array.from({ length: 100 }, (_, index) => ({ tenant: `t${index}`, at: IN_DAY }));
+    const clean = setup();
+    onlyOpen(clean, [YESTERDAY]);
+    clean.data.add(academies);
+    await runRollupTick(clean.env);
+    expect(clean.d1.batches).toBeGreaterThan(1);
+
+    const fixture = setup();
+    onlyOpen(fixture, [YESTERDAY]);
+    fixture.data.add(academies);
+    fixture.d1.fail = (statement, batch) => batch === 2 && statement.includes("day_rollups");
+    await runRollupTick(fixture.env);
+
+    expect(closedDays(fixture)).toEqual([]);
+    expect(stored(fixture).length).toBeGreaterThan(0);
+    expect(stored(fixture).length).toBeLessThan(100);
+    expect(signals(fixture)).toEqual(["analytics-rollup-late:yesterday"]);
+
+    fixture.d1.fail = undefined;
+    await runRollupTick(fixture.env);
+
+    expect(closedDays(fixture)).toEqual([YESTERDAY]);
+    expect(stored(fixture)).toEqual(stored(clean));
+  });
+
+  it("ends in the same rows under two ticks at once", async () => {
+    const fixture = setup();
+    onlyOpen(fixture, [YESTERDAY]);
+    fixture.data.add([...events("a", 2), ...events("b", 5)]);
+
+    await Promise.all([runRollupTick(fixture.env), runRollupTick(fixture.env)]);
+
+    expect(stored(fixture).map((row) => [row.tenant_id, row.views])).toEqual([["a", 2], ["b", 5]]);
+    expect(closedDays(fixture)).toEqual([YESTERDAY]);
+    expect(signals(fixture)).toEqual([]);
+  });
+
+  it("runs from the cron handler", async () => {
+    const fixture = setup();
+    onlyOpen(fixture, [YESTERDAY]);
+    fixture.data.add([{ tenant: "a", at: IN_DAY }]);
+
+    await worker.scheduled({} as ScheduledController, fixture.env);
+
+    expect(closedDays(fixture)).toEqual([YESTERDAY]);
+  });
+});
+
+describe("a tick", () => {
+  it("closes 3 of 89 open days, yesterday first and then the oldest, until all are closed", async () => {
+    const fixture = setup();
+    const days = candidateDays(NOW);
+    expect(days.length).toBeGreaterThanOrEqual(88);
+
+    await runRollupTick(fixture.env);
+
+    expect(fixture.sql.sql).toHaveLength(18);
+    expect([0, 6, 12].map((index) => dayRead(fixture.sql.sql[index]!))).toEqual([YESTERDAY, days[0]!, days[1]!]);
+    expect(closedDays(fixture)).toEqual([days[0]!, days[1]!, YESTERDAY]);
+    expect(signals(fixture)).toEqual([]);
+
+    for (let tick = 1; tick < Math.ceil(days.length / 3); tick += 1) await runRollupTick(fixture.env);
+    expect(closedDays(fixture)).toEqual(days);
+    expect(fixture.sql.sql).toHaveLength(days.length * 6);
+
+    await runRollupTick(fixture.env);
+    expect(fixture.sql.sql).toHaveLength(days.length * 6);
+  });
+
+  it("ends at a temporary refusal, leaving nothing of the day behind", async () => {
+    const fixture = setup();
+    onlyOpen(fixture, [candidateDays(NOW)[40]!, YESTERDAY]);
+    fixture.sql.answer = refusing(true);
+
+    await runRollupTick(fixture.env);
+
+    expect(fixture.sql.sql).toHaveLength(1);
+    expect(stored(fixture)).toEqual([]);
+    expect(closedDays(fixture)).toEqual([]);
+    expect(signals(fixture)).toEqual(["analytics-read-failed:temporary"]);
+  });
+
+  it("goes on to the other days after a permanent failure, without closing that one", async () => {
+    const fixture = setup();
+    fixture.data.add([{ tenant: "a", at: IN_DAY }]);
+    fixture.sql.answer = (statement) => {
+      // The last statement of yesterday fails: nothing of the other five may be kept.
+      if (dayRead(statement) === YESTERDAY && statement.includes("blob12")) throw sqlFailure(false);
+      return fixture.data.answer(statement);
+    };
+
+    await runRollupTick(fixture.env);
+
+    const days = candidateDays(NOW);
+    expect(stored(fixture)).toEqual([]);
+    expect(closedDays(fixture)).toEqual(days.slice(0, 3));
+    expect(signals(fixture)).toEqual(["analytics-read-failed:permanent"]);
+  });
+
+  it("stops after a bounded number of days when every one fails", async () => {
+    const fixture = setup();
+    fixture.sql.answer = refusing(false);
+
+    await runRollupTick(fixture.env);
+
+    expect(fixture.sql.sql).toHaveLength(6);
+    expect(closedDays(fixture)).toEqual([]);
+  });
+
+  it("gives up on a statement that never answers, and ends", async () => {
+    jest.useFakeTimers({ now: NOW });
+    try {
+      const fixture = setup();
+      onlyOpen(fixture, [candidateDays(NOW)[40]!, YESTERDAY]);
+      fixture.sql.answer = () => new Promise<never>(() => undefined);
+      let done = false;
+      const tick = runRollupTick(fixture.env).then(() => {
+        done = true;
+      });
+      for (let waited = 0; waited < 20_000 && !done; waited += 500) {
+        // A digest settles off the microtask queue: a real turn of the event loop.
+        await hashCacheKey("turn");
+        jest.advanceTimersByTime(500);
+      }
+      await tick;
+
+      expect(fixture.sql.sql).toHaveLength(1);
+      expect(closedDays(fixture)).toEqual([]);
+      expect(signals(fixture)).toEqual(["analytics-read-failed:temporary"]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("reports a missing SQL binding and closes nothing", async () => {
+    const fixture = setup();
+    onlyOpen(fixture, [YESTERDAY]);
+    delete (fixture.env as { ANALYTICS_SQL?: unknown }).ANALYTICS_SQL;
+
+    await runRollupTick(fixture.env);
+
+    expect(closedDays(fixture)).toEqual([]);
+    expect(signals(fixture)).toEqual(["analytics-read-failed:permanent"]);
+  });
+
+  it("does not take a row without its figures for an empty day", async () => {
+    const fixture = setup();
+    onlyOpen(fixture, [YESTERDAY]);
+    fixture.sql.answer = (statement) => (statement.includes("time_count") ? [{ index1: "a" }] : []);
+
+    await runRollupTick(fixture.env);
+
+    expect(closedDays(fixture)).toEqual([]);
+    expect(stored(fixture)).toEqual([]);
+    expect(signals(fixture)).toEqual(["analytics-read-failed:permanent"]);
+  });
+});
+
+describe("an answer that reaches the row limit", () => {
+  it("is read again by academy id range until every part is whole", async () => {
+    const fixture = setup();
+    onlyOpen(fixture, [YESTERDAY]);
+    for (const tenant of ["a", "b", "c"]) {
+      fixture.data.add(events(tenant, 4_000, (index) => ({ path: `/${index}`, visitor: `v${index}` })));
+    }
+
+    await runRollupTick(fixture.env);
+
+    // Totals 1, pages 1 + 3 parts, the four other lists 1 each.
+    expect(fixture.sql.sql).toHaveLength(9);
+    for (const tenant of ["a", "b", "c"]) {
+      const row = rowOf(fixture, tenant);
+      const lists = parseDayBreakdowns(row.breakdowns);
+      expect(row.views).toBe(4_000);
+      expect(lists.pages).toHaveLength(100);
+      expect(lists.other.pages).toBe(3_900);
+    }
+    expect(closedDays(fixture)).toEqual([YESTERDAY]);
+  });
+
+  it("keeps an academy the totals do not name when its list is split", async () => {
+    const fixture = setup();
+    onlyOpen(fixture, [YESTERDAY]);
+    for (const tenant of ["a", "b"]) {
+      fixture.data.add([{ tenant, at: IN_DAY }]);
+      fixture.data.add(events(tenant, 6_000, (index) => ({ type: "event", name: `e${index}` })));
+    }
+    fixture.data.add([
+      { tenant: "0first", at: IN_DAY, type: "event", name: "x" },
+      { tenant: "zlast", at: IN_DAY, type: "event", name: "x" },
+    ]);
+
+    await runRollupTick(fixture.env);
+
+    expect(stored(fixture).map((row) => row.tenant_id)).toEqual(["0first", "a", "b", "zlast"]);
+    expect(parseDayBreakdowns(rowOf(fixture, "zlast").breakdowns).events).toEqual([["x", 1, 1]]);
+    expect(parseDayBreakdowns(rowOf(fixture, "a").breakdowns).other.events).toBe(5_950);
+  });
+
+  it("keeps the top rows of one academy at the limit and counts the rest as other", async () => {
+    const fixture = setup();
+    onlyOpen(fixture, [YESTERDAY]);
+    fixture.data.add(events("a", 10_050, (index) => ({ path: `/${index}` })));
+    fixture.data.add(events("a", 3, () => ({ path: "/popular" })));
+
+    await runRollupTick(fixture.env);
+
+    // The full answer, then the one academy seen and whatever lies on either side of it.
+    expect(fixture.sql.sql.filter((statement) => statement.includes("GROUP BY index1, blob2"))).toHaveLength(4);
+    const lists = parseDayBreakdowns(rowOf(fixture, "a").breakdowns);
+    expect(lists.pages[0]).toEqual(["/popular", 3, 1]);
+    expect(lists.pages).toHaveLength(100);
+    expect(lists.other.pages).toBe(10_053 - 3 - 99);
+    expect(closedDays(fixture)).toEqual([YESTERDAY]);
+  });
+
+  it("pages the totals by academy id beyond the limit", async () => {
+    const fixture = setup();
+    onlyOpen(fixture, [YESTERDAY]);
+    fixture.data.add(Array.from({ length: 10_500 }, (_, index) => ({ tenant: `t${index}`, at: IN_DAY })));
+
+    await runRollupTick(fixture.env);
+
+    const rows = stored(fixture);
+    expect(rows).toHaveLength(10_500);
+    expect(rows.every((row) => row.views === 1 && row.visitors === 1)).toBe(true);
+    expect(fixture.sql.sql.filter((statement) => statement.includes("index1 > 't"))).not.toEqual([]);
+    expect(closedDays(fixture)).toEqual([YESTERDAY]);
+  }, 30_000);
+
+  it("never closes a day whose split did not finish within the statement bounds of a day and a tick", async () => {
+    const fixture = setup();
+    const older = candidateDays(NOW)[40]!;
+    onlyOpen(fixture, [older, YESTERDAY]);
+    // However narrow the range, the pages answer comes back full of further academies inside it.
+    // Base 36 at a fixed width, so ids order as their numbers and the space never runs out.
+    const id = (value: bigint) => `t${value.toString(36).padStart(60, "0")}`;
+    const bound = (statement: string, operator: string, otherwise: bigint) => {
+      const match = new RegExp(`index1 ${operator} 't([0-9a-z]+)'`).exec(statement);
+      if (match === null) return otherwise;
+      return [...match[1]!].reduce((value, digit) => value * 36n + BigInt(Number.parseInt(digit, 36)), 0n);
+    };
+    fixture.sql.answer = (statement): AnalyticsRow[] => {
+      if (!statement.includes("GROUP BY index1, blob2")) return fixture.data.answer(statement);
+      const low = bound(statement, ">", 0n);
+      const high = bound(statement, "<=", bound(statement, "<", 36n ** 59n));
+      const step = (high - low) / 10_001n;
+      return Array.from({ length: 10_000 }, (_, index) => ({
+        index1: id(low + BigInt(index + 1) * step),
+        blob2: "/",
+        views: 1,
+        visitors: 1,
+      }));
+    };
+
+    await runRollupTick(fixture.env);
+
+    // Yesterday stops at its own bound, the next day at what the tick has left.
+    expect(fixture.sql.sql.filter((statement) => dayRead(statement) === YESTERDAY)).toHaveLength(100);
+    expect(fixture.sql.sql.length).toBeLessThanOrEqual(150);
+    expect(closedDays(fixture)).toEqual([]);
+    expect(stored(fixture)).toEqual([]);
+    expect(signals(fixture)).toEqual(["analytics-rollup-late:yesterday"]);
+  }, 30_000);
+
+  it("splits again a part that is still full", async () => {
+    const fixture = setup();
+    onlyOpen(fixture, [YESTERDAY]);
+    for (let academy = 0; academy < 16; academy += 1) {
+      fixture.data.add(events(`t${academy}`, 5_000, (index) => ({ path: `/${index}` })));
+    }
+
+    await runRollupTick(fixture.env);
+
+    // 80,000 rows: a first split leaves parts that are full again. A row lost anywhere would be missing from `other`.
+    expect(stored(fixture)).toHaveLength(16);
+    expect(stored(fixture).map((row) => parseDayBreakdowns(row.breakdowns).other.pages)).toEqual(Array(16).fill(4_900));
+    expect(closedDays(fixture)).toEqual([YESTERDAY]);
+  }, 30_000);
+
+  it("starts no further day in a tick that has already read many rows", async () => {
+    const fixture = setup();
+    const older = candidateDays(NOW)[40]!;
+    onlyOpen(fixture, [older, YESTERDAY]);
+    fixture.data.add(events("a", 9_000, (index) => ({ path: `/${index}`, visitor: `v${index}` })));
+    fixture.data.add(Array.from({ length: 9_000 }, (_, index) => ({ tenant: "b", at: IN_DAY, type: "event" as const, name: `e${index}` })));
+    fixture.data.add(Array.from({ length: 16_000 }, (_, index) => ({ tenant: `c${index % 8_000}`, at: IN_DAY })));
+
+    await runRollupTick(fixture.env);
+    expect(closedDays(fixture)).toEqual([YESTERDAY]);
+
+    await runRollupTick(fixture.env);
+    expect(closedDays(fixture)).toEqual([older, YESTERDAY]);
+  }, 30_000);
+});
+
+describe("the stored breakdowns", () => {
+  const size = (text: string) => new TextEncoder().encode(text).length;
+  const sum = (entries: readonly (readonly (string | number)[])[], at: number) =>
+    entries.reduce((total, entry) => total + (entry[at] as number), 0);
+  const arabic = "%D8%A7%D9%84%D8%B1%D9%8A%D8%A7%D8%B6%D9%8A%D8%A7%D8%AA";
+
+  it("keep the largest rows of each list and count the rest", () => {
+    const pages = Array.from({ length: 150 }, (_, index): [string, number, number] => [`/${index}`, 150 - index, 1]);
+    const events = Array.from({ length: 60 }, (_, index): [string, number, number] => [`e${index}`, 1, 1]);
+    const document = parseDayBreakdowns(
+      encodeDayBreakdowns({ pages: pages.toReversed(), referrers: [], geo: [], devices: [], events }),
+    );
+
+    expect(document.pages).toEqual(pages.slice(0, 100));
+    expect(document.other.pages).toBe(sum(pages.slice(100), 1));
+    // Equal counts are ordered by key.
+    expect(document.events.map((entry) => entry[0])).toEqual(events.map((entry) => entry[0]).sort().slice(0, 50));
+    expect(document.other.events).toBe(10);
+  });
+
+  it("stay within 32 KiB of UTF-8, dropping the smallest rows into other", () => {
+    const lists = {
+      pages: Array.from({ length: 100 }, (_, index): [string, number, number] => [
+        `/courses/${index}/${arabic.repeat(12)}`,
+        1_000 - index,
+        3,
+      ]),
+      referrers: Array.from({ length: 50 }, (_, index): [string, string, string, string, number] => [
+        `r${index}.example`,
+        "مصدر".repeat(50),
+        "وسيط".repeat(50),
+        "حملة".repeat(50),
+        500 - index,
+      ]),
+      geo: Array.from({ length: 50 }, (_, index): [string, string, number, number] => ["SA", `مدينة ${index}`, 2, 1]),
+      devices: [["Desktop", 5, 2], ["Mobile", 4, 2], ["Tablet", 1, 1]] as [string, number, number][],
+      events: Array.from({ length: 50 }, (_, index): [string, number, number] => [`event ${index}`, 1, 1]),
+    };
+
+    const text = encodeDayBreakdowns(lists);
+    const document = parseDayBreakdowns(text);
+
+    expect(size(text)).toBeLessThanOrEqual(32 * 1024);
+    expect(size(text)).toBeGreaterThan(30 * 1024);
+    expect(document.devices).toHaveLength(3);
+    expect(sum(document.pages, 1) + document.other.pages).toBe(sum(lists.pages, 1));
+    expect(sum(document.referrers, 4) + document.other.referrers).toBe(sum(lists.referrers, 4));
+    expect(sum(document.geo, 2) + document.other.geo).toBe(sum(lists.geo, 2));
+    expect(sum(document.events, 1) + document.other.events).toBe(sum(lists.events, 1));
+    // The smallest go first: a list keeps a row only while every dropped one is no larger.
+    expect(document.events.length).toBeLessThan(50);
+    expect(document.pages[0]![1]).toBe(1_000);
+  });
+
+  it("cut a path at 512 characters, never inside an escape, a letter or a surrogate pair", () => {
+    const x = (length: number) => "x".repeat(length);
+    expect(truncatePath("/short")).toBe("/short");
+    expect(truncatePath(`${x(511)}%20tail`)).toBe(x(511));
+    expect(truncatePath(`${x(510)}%20tail`)).toBe(x(510));
+    expect(truncatePath(`${x(509)}%20tail`)).toBe(`${x(509)}%20`);
+    expect(truncatePath(`${x(509)}%D8%A7`)).toBe(x(509));
+    expect(truncatePath(`${x(506)}%D8%A7zz`)).toBe(`${x(506)}%D8%A7`);
+    expect(truncatePath(`${x(506)}%E2%80%8Fzz`)).toBe(x(506));
+    expect(truncatePath(`${x(511)}😀`)).toBe(x(511));
+    expect(truncatePath(`${x(510)}😀zz`)).toBe(`${x(510)}😀`);
+    for (let pad = 490; pad <= 512; pad += 1) {
+      const cut = truncatePath(`${x(pad)}${arabic}`);
+      expect(cut.length).toBeLessThanOrEqual(512);
+      expect(() => decodeURIComponent(cut)).not.toThrow();
+    }
+  });
+
+  it("add up the paths that become one when cut", () => {
+    const long = "/x".repeat(300);
+    const document = parseDayBreakdowns(
+      encodeDayBreakdowns({
+        pages: [[`${long}/1`, 4, 2], [`${long}/2`, 3, 1], ["/", 5, 5]],
+        referrers: [],
+        geo: [],
+        devices: [],
+        events: [],
+      }),
+    );
+    expect(document.pages).toEqual([[long.slice(0, 512), 7, 3], ["/", 5, 5]]);
+  });
+
+  it("are read back strictly", () => {
+    const valid = JSON.parse(encodeDayBreakdowns({ pages: [["/", 1, 1]], referrers: [], geo: [], devices: [], events: [] }));
+    const changed = (change: Record<string, unknown>) => () => parseDayBreakdowns(JSON.stringify({ ...valid, ...change }));
+    expect(changed({})).not.toThrow();
+    for (const change of [
+      { v: 2 },
+      { extra: 1 },
+      { pages: {} },
+      { pages: [["/", 1]] },
+      { pages: [["/", 1, 1, 1]] },
+      { pages: [[1, 1, 1]] },
+      { pages: [["/", -1, 1]] },
+      { pages: [["/", 1.5, 1]] },
+      { pages: [["/", "1", 1]] },
+      { events: undefined },
+      { other: { pages: 0, referrers: 0, geo: 0 } },
+      { other: { pages: 0, referrers: 0, geo: 0, events: null } },
+    ]) {
+      expect(changed(change), JSON.stringify(change)).toThrow();
+    }
+    expect(() => parseDayBreakdowns("")).toThrow();
+    expect(() => parseDayBreakdowns("null")).toThrow();
+  });
+});
+
+describe("an erased academy", () => {
+  const erase = ({ d1 }: Fixture, tenant: string) =>
+    d1.db.query("INSERT INTO erased_tenants (tenant_id, erased_at) VALUES (?1, ?2)").run(tenant, NOW);
+
+  it("is never written back", async () => {
+    const fixture = setup();
+    onlyOpen(fixture, [YESTERDAY]);
+    fixture.data.add([...events("gone", 2), ...events("kept", 1)]);
+    erase(fixture, "gone");
+
+    await runRollupTick(fixture.env);
+
+    expect(stored(fixture).map((row) => row.tenant_id)).toEqual(["kept"]);
+    expect(closedDays(fixture)).toEqual([YESTERDAY]);
+  });
+
+  it("stays erased when the erasure lands between the reads and the write", async () => {
+    const fixture = setup();
+    onlyOpen(fixture, [YESTERDAY]);
+    fixture.data.add([...events("gone", 2), ...events("kept", 1)]);
+    fixture.sql.answer = (statement) => {
+      if (statement.includes("blob12")) erase(fixture, "gone");
+      return fixture.data.answer(statement);
+    };
+
+    await runRollupTick(fixture.env);
+
+    expect(stored(fixture).map((row) => row.tenant_id)).toEqual(["kept"]);
+  });
+});
+
+describe("retention", () => {
+  function history(fixture: Fixture): void {
+    const day = fixture.d1.db.query(
+      "INSERT INTO day_rollups (tenant_id, day, views, visitors, time_sum, time_count, computed_at, breakdowns) VALUES ('a', ?1, 0, 0, 0, 0, 0, '{}')",
+    );
+    const closed = fixture.d1.db.query("INSERT INTO closed_days (day, closed_at) VALUES (?1, 0)");
+    for (const old of ["2024-11-22", "2024-11-23"]) {
+      day.run(old);
+      closed.run(old);
+    }
+    const mark = fixture.d1.db.query("INSERT INTO erased_tenants (tenant_id, erased_at) VALUES (?1, ?2)");
+    mark.run("old", NOW - 121 * DAY_MS);
+    mark.run("recent", NOW - 119 * DAY_MS);
+  }
+
+  const kept = ({ d1 }: Fixture) => ({
+    days: d1.rows<{ day: string }>("SELECT day FROM day_rollups WHERE day < '2025' ORDER BY day").map((row) => row.day),
+    closed: d1.rows<{ day: string }>("SELECT day FROM closed_days WHERE day < '2025' ORDER BY day").map((row) => row.day),
+    marks: d1.rows<{ tenant_id: string }>("SELECT tenant_id FROM erased_tenants ORDER BY tenant_id").map((row) => row.tenant_id),
+  });
+
+  it("drops days past 25 months and marks past 120 days once yesterday is closed", async () => {
+    const fixture = setup();
+    onlyOpen(fixture, [YESTERDAY]);
+    history(fixture);
+
+    await runRollupTick(fixture.env);
+
+    expect(kept(fixture)).toEqual({ days: ["2024-11-23"], closed: ["2024-11-23"], marks: ["recent"] });
+  });
+
+  it("waits while yesterday is still open", async () => {
+    const fixture = setup();
+    onlyOpen(fixture, [YESTERDAY]);
+    history(fixture);
+    fixture.sql.answer = refusing(true);
+
+    await runRollupTick(fixture.env);
+
+    expect(kept(fixture).days).toEqual(["2024-11-22", "2024-11-23"]);
+    expect(kept(fixture).marks).toEqual(["old", "recent"]);
+  });
+});
+
+describe("the late signal", () => {
+  const late = (subject: "yesterday" | "expiring") => ({
+    indexes: ["ops"],
+    blobs: ["signal", "analytics-rollup-late", subject],
+    doubles: [1],
+  });
+  const lateRows = ({ points }: Fixture) => points.filter((point) => point.blobs![1] === "analytics-rollup-late");
+
+  it("says yesterday once it is still open six hours after its end", async () => {
+    const fixture = setup();
+    onlyOpen(fixture, [YESTERDAY]);
+    fixture.sql.answer = refusing(true);
+
+    await runRollupTick(fixture.env, Date.parse("2026-12-23T02:59:59Z"));
+    expect(lateRows(fixture)).toEqual([]);
+
+    await runRollupTick(fixture.env, Date.parse("2026-12-23T03:00:00Z"));
+    expect(lateRows(fixture)).toEqual([late("yesterday")]);
+  });
+
+  it("says expiring, in one row, when an open day has less than two days of raw rows left", async () => {
+    const fixture = setup();
+    const at = Date.parse("2026-12-23T12:00:00Z");
+    onlyOpen(fixture, [candidateDays(at)[0]!, YESTERDAY], at);
+    fixture.sql.answer = refusing(true);
+
+    await runRollupTick(fixture.env, at);
+
+    expect(lateRows(fixture)).toEqual([late("expiring")]);
+  });
+
+  it("is silent when the tick closes what was due", async () => {
+    const fixture = setup();
+
+    await runRollupTick(fixture.env, Date.parse("2026-12-23T12:00:00Z"));
+
+    // 86 days are still to be backfilled, none of them near the end of its raw rows.
+    expect(fixture.points).toEqual([]);
+  });
+
+  it("is loud without the database", async () => {
+    const fixture = setup();
+    delete (fixture.env as { ROLLUPS_DB?: unknown }).ROLLUPS_DB;
+
+    await expect(runRollupTick(fixture.env)).rejects.toThrow("ROLLUPS_DB");
+
+    expect(lateRows(fixture)).toEqual([late("yesterday")]);
+    expect(logged.some((line) => line.includes("analytics_rollup_late"))).toBe(true);
+    expect(fixture.sql.sql).toEqual([]);
+  });
+
+  it("is loud when D1 fails", async () => {
+    const fixture = setup();
+    fixture.d1.fail = (statement) => statement.includes("closed_days");
+
+    await expect(runRollupTick(fixture.env)).rejects.toThrow("D1_ERROR");
+
+    expect(lateRows(fixture)).toEqual([late("yesterday")]);
+    expect(fixture.sql.sql).toEqual([]);
+  });
+
+  it("is loud when retention fails", async () => {
+    const fixture = setup();
+    onlyOpen(fixture, [YESTERDAY]);
+    fixture.d1.fail = (statement) => statement.startsWith("DELETE");
+
+    await runRollupTick(fixture.env);
+
+    expect(closedDays(fixture)).toEqual([YESTERDAY]);
+    expect(lateRows(fixture)).toEqual([late("yesterday")]);
+  });
+});

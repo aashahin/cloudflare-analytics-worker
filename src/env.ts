@@ -14,6 +14,9 @@ export interface Env {
   // KV namespace for domain allowlist
   DOMAINS_KV: KVNamespace;
 
+  /** D1 daily rollups (`d1_databases` in wrangler.jsonc), written by the cron. Every tick fails while it is absent. */
+  ROLLUPS_DB?: D1Database;
+
   /**
    * Workers Rate Limit binding (`ratelimits` in wrangler.jsonc).
    * POST /api/collect is limited to 300 events / 60s per CF-Connecting-IP and

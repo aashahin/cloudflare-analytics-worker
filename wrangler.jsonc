@@ -24,12 +24,10 @@
     { "pattern": "*/__manhali/analytics/collect", "zone_name": "manhali.com" }
   ],
   // ─── Triggers ───────────────────────────────────────────────────────────────
-  // Explicitly disabled. Cloudflare only *removes* a Cron Trigger when the config
-  // sets `crons = []`; omitting or commenting out the key leaves an existing
-  // trigger attached to the deployed Worker. Analytics Engine has built-in 90-day
-  // retention, so there is no scheduled rollup/cleanup work, and this Worker
-  // exports no scheduled() handler.
-  "triggers": { "crons": [] },
+  // The daily rollup (src/lib/rollup.ts): each run closes the Riyadh days that are
+  // due into D1, at most three of them. This list is the whole set of the Worker's
+  // Cron Triggers: a deploy replaces whatever was attached before.
+  "triggers": { "crons": ["*/10 * * * *"] },
   // A normal page lifecycle emits a pageview and one beacon. The IP quota allows
   // 150 complete lifecycles/minute per Cloudflare location, sized so visitors
   // behind shared/NAT client IPs do not throttle each other. Limits are
@@ -62,6 +60,17 @@
   // SQL reads of the same data, without an API token. The binding can read every dataset in the account, so
   // src/lib/query.ts names only this environment's dataset. It always queries the remote service.
   "analytics": { "binding": "ANALYTICS_SQL" },
+  // ─── D1 (daily rollups) ──────────────────────────────────────────────────────
+  // The all-zero id is filled in when the database is created. Keep an id here:
+  // without one Wrangler creates a database during a deploy.
+  "d1_databases": [
+    {
+      "binding": "ROLLUPS_DB",
+      "database_name": "manhali-analytics",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
   // ─── KV Namespace (Domain allowlist) ─────────────────────────────────────────
   "kv_namespaces": [
     { "binding": "DOMAINS_KV", "id": "e2809ede5e784984b34d6c85a16465bd" }
@@ -104,6 +113,16 @@
         { "binding": "TENANT_ANALYTICS", "dataset": "manhali_tenant_analytics_sandbox" }
       ],
       "analytics": { "binding": "ANALYTICS_SQL" },
+      "triggers": { "crons": ["*/10 * * * *"] },
+      // The all-zero id is filled in when the database is created; see the top level.
+      "d1_databases": [
+        {
+          "binding": "ROLLUPS_DB",
+          "database_name": "manhali-analytics-sandbox",
+          "database_id": "00000000-0000-0000-0000-000000000000",
+          "migrations_dir": "migrations"
+        }
+      ],
       "kv_namespaces": [
         { "binding": "DOMAINS_KV", "id": "b42f911b69c748aa84dc0408afda515a" }
       ],

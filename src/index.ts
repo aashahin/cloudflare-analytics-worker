@@ -4,7 +4,8 @@
 // Data flow:
 //   1. Ingestion: writeDataPoint() → Analytics Engine (90-day retention)
 //   2. Live queries: ANALYTICS_SQL binding → Analytics Engine
-//   3. No D1 — Analytics Engine is the sole data store.
+//   3. History: a cron closes each Riyadh day into D1 (`ROLLUPS_DB`). Write only,
+//      no answer reads it.
 
 import { WorkerEntrypoint } from "cloudflare:workers";
 
@@ -38,6 +39,7 @@ import {
   getTopPages,
   getTopReferrers,
 } from "@/lib/query.ts";
+import { runRollupTick } from "@/lib/rollup.ts";
 import { EVENT_TYPES } from "@/lib/schema.ts";
 import { type CollectPayload, resolveTenant } from "@/lib/tenant.ts";
 import {
@@ -308,6 +310,12 @@ export default {
         500,
       );
     }
+  },
+
+  // ─── Cron Handler ────────────────────────────────────────────────────────
+
+  async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
+    await runRollupTick(env);
   },
 };
 
