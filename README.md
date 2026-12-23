@@ -1,6 +1,6 @@
 # Analytics Worker
 
-Privacy-first, cookie-free analytics engine for Manhali tenants. It runs on Cloudflare Workers, stores events in Analytics Engine, validates browser origins through KV, and exposes query APIs for the platform dashboard.
+Privacy-first, cookie-free analytics engine for Manhali tenants. It runs on Cloudflare Workers, stores events in Analytics Engine, keeps daily history in D1, validates browser origins through KV, and exposes query APIs for the platform dashboard.
 
 See `ANALYTICS_ARCHITECTURE.md` for the internal data model and flow details.
 
@@ -13,11 +13,14 @@ Backend ── POST /api/collect (Bearer + tid) ────→ Analytics Worker
 
 Dashboard ── GET /api/* (admin/scoped token) ───→ Worker ── ANALYTICS_SQL ──→ Analytics Engine
 Admin ── /api/admin/domains , /api/admin/token ─→ Worker ── KV / HMAC ─→ DOMAINS_KV
+
+Cron (every 10 min) ─────────────────────────────→ Worker ── ANALYTICS_SQL ──→ one closed day ──→ ROLLUPS_DB
 ```
 
 **Storage**
 
 - **Analytics Engine**: event storage and live analytics queries, with 90-day retention
+- **D1 (`ROLLUPS_DB`)**: one row per academy and day, kept for 25 months. Written by the cron; no route reads it yet
 - **KV (`DOMAINS_KV`)**: per-tenant domain allowlist used by browser collection
 
 ## Development
@@ -50,11 +53,15 @@ bun run tail
 ```bash
 # KV namespace for per-tenant domain allowlists
 wrangler kv namespace create DOMAINS_KV
+
+# D1 database for the daily rollups, one per environment
+wrangler d1 create manhali-analytics           # production
+wrangler d1 create manhali-analytics-sandbox   # sandbox
 ```
 
 ### 2. Update `wrangler.jsonc`
 
-Set the KV namespace ID. `"analytics": { "binding": "ANALYTICS_SQL" }` is the SQL read binding.
+Set the KV namespace ID, and each D1 `database_id` in place of the all-zero placeholder. `"analytics": { "binding": "ANALYTICS_SQL" }` is the SQL read binding.
 
 ```jsonc
 "kv_namespaces": [
@@ -82,11 +89,13 @@ wrangler secret put FINGERPRINT_SECRET   # dedicated visitor-hash secret
 wrangler secret put INGEST_TOKEN         # optional dedicated token for server-to-server ingestion
 ```
 
-### 4. Deploy
+### 4. Apply the migrations, then deploy
+
+The tables must exist before the Worker that writes them runs.
 
 ```bash
-bun run deploy:production
-bun run deploy:sandbox
+bun run db:migrate:production && bun run deploy:production
+bun run db:migrate:sandbox && bun run deploy:sandbox
 ```
 
 ### 5. Register tenant domains
@@ -239,8 +248,9 @@ Tenant resolution priority on collect:
 | Binding                  | Type             | Purpose                                      |
 | ------------------------ | ---------------- | -------------------------------------------- |
 | `ANALYTICS`              | Analytics Engine | Event storage via `writeDataPoint()`         |
-| `ANALYTICS_SQL`          | Analytics SQL    | Dashboard reads, without an API token        |
-| `TENANT_ANALYTICS`       | Analytics Engine | `analytics-read-failed` rows for the platform alert check |
+| `ANALYTICS_SQL`          | Analytics SQL    | Dashboard and rollup reads, without an API token |
+| `ROLLUPS_DB`             | D1               | Daily history, written by the cron           |
+| `TENANT_ANALYTICS`       | Analytics Engine | `analytics-read-failed` and `analytics-rollup-late` rows for the platform alert check |
 | `DOMAINS_KV`             | KV               | Per-tenant domain allowlist                  |
 | `COLLECT_RATE_LIMIT`     | Rate Limit       | Public collect quota per client IP           |
 | `SITE_COLLECT_RATE_LIMIT` | Rate Limit      | Site and origin quota before KV lookup       |

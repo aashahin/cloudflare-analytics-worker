@@ -4,19 +4,19 @@ This document describes the runtime architecture, ingestion flow, auth model, an
 
 ## Overview
 
-The worker has four responsibilities:
+The worker has five responsibilities:
 
 1. **Serve the tracker** from `GET /tracker.js?sid=...`
 2. **Ingest events** from browsers and server-to-server callers at `POST /api/collect`
 3. **Query Analytics Engine** for dashboard endpoints under `/api/*`
 4. **Manage tenant access** with domain allowlists and tenant-scoped tokens under `/api/admin/*`
+5. **Keep daily history**: a cron closes each day into D1 ("Daily Rollup" below)
 
 The storage model is intentionally small:
 
-- **Cloudflare Analytics Engine**: sole analytics event store and query source
+- **Cloudflare Analytics Engine**: the event store, and the only source any answer is read from
+- **Cloudflare D1** (`ROLLUPS_DB`): daily history, written by the cron and not yet read
 - **Cloudflare KV**: per-tenant domain allowlist for browser-origin validation
-
-There is no D1 or other persistent application database in this worker.
 
 ---
 
@@ -246,7 +246,7 @@ For every accepted collect request the worker performs:
 - page paths sanitized
 
 5. Bot filtering using the request User-Agent
-6. Visitor hash generation using tenant ID + IP + UA + current UTC day + `FINGERPRINT_SECRET` (tenant-scoped so the same visitor cannot be correlated across tenants; rotates daily)
+6. Visitor hash generation using tenant ID + IP + UA + current Riyadh day + `FINGERPRINT_SECRET` (tenant-scoped so the same visitor cannot be correlated across tenants; rotates daily)
 7. Geo, device, referrer, and UTM extraction
 8. `env.ANALYTICS.writeDataPoint()` fire-and-forget write
 
@@ -289,9 +289,47 @@ A query is never tried twice inside one request.
 
 The first failure of an episode writes one `analytics-read-failed` row (`temporary` or `permanent`) to the `TENANT_ANALYTICS` dataset for the alert check of `manhali-async` (docs/cloudflare/alerts.md in the platform repository). A temporary episode that is still failing writes the row again every four minutes, so a lasting one reaches the alert from a single isolate. A temporary episode ends with the next successful query; a permanent one after ten minutes without a permanent failure.
 
-Visitor counts returned as `uniqueVisitors` are unique daily visitors. The underlying visitor hash intentionally rotates every UTC day, so these values should not be interpreted as a cross-day person count.
+Visitor counts returned as `uniqueVisitors` are unique daily visitors. The underlying visitor hash intentionally rotates every Riyadh day, so these values should not be interpreted as a cross-day person count.
 
 The query layer validates `tenantId` before embedding it into SQL as a quoted literal.
+
+---
+
+## Daily Rollup
+
+Analytics Engine deletes raw rows after 90 days, so a cron (`*/10 * * * *`) keeps the history in D1. Nothing reads it
+yet.
+
+**The day** is a Riyadh day (a fixed UTC+3), defined once in `src/lib/day.ts`. The visitor hash rotates on the same day,
+so a closed day holds one hash per visitor. Rows written before the hash moved from the UTC day count up to about 2%
+more visitors.
+
+**Which days.** A day can be closed from 30 minutes after its end. Due are the days not in `closed_days` that began at
+most 89 days ago: a partly expired day is never stored. A run closes at most 3, yesterday first and then the oldest open
+ones, and tries at most 6, so the backfill of 89 days takes about five hours and a missed day heals by itself. There is
+no operator command or route for it. A run also stops taking days once those it closed have read 30,000 rows.
+
+**Reads** (`src/lib/rollup-read.ts`). Six grouped statements per day over every academy (totals, pages, referrers, geo,
+devices, custom events), one after the other through `ANALYTICS_SQL`, without the dashboard caches. An answer of 10,000
+rows may be cut: the totals are paged by `index1`, a list is split by academy id range, and one academy that still fills
+an answer keeps its largest rows. A day may cost 64 statements. `visitors` is counted over pageview and beacon rows, as
+in the dashboard's overview.
+
+A refused statement leaves the day open and writes nothing of it; it is reported through `analytics-read-failed`. A
+temporary refusal or a hung statement also ends the run, because the account's query limit is shared with production.
+
+**Tables** (`migrations/`). `day_rollups` holds one row per academy and day; an academy without one had no visits on a
+day listed in `closed_days`. `breakdowns` is versioned JSON of at most 32 KiB (`src/lib/day-breakdowns.ts`): the top 100
+pages, 50 referrers, 50 places and 50 events, and every device type; the rest is added up in `other`. `erased_tenants`
+lists deleted academies, which the write statement itself leaves out. No visitor hash is stored.
+
+**Writes** are upserts in D1 batches, and `closed_days` is written after the last one, so a repeated, interrupted or
+overlapping run ends in the same rows. After yesterday closes, days older than 25 months and erasure marks older than
+120 days are deleted.
+
+**Late.** A run writes one `analytics-rollup-late` row to `TENANT_ANALYTICS`: `expiring` when an open day has less than
+two days of raw rows left, otherwise `yesterday` when yesterday is still open six hours after its end, or when the run
+failed at something other than a refused query (D1, the configuration, a day too large to read).
 
 ---
 
@@ -340,7 +378,7 @@ charged first, so one academy's refused requests never use up the shared total.
 Failed authentication
 attempts consume a 60 requests/minute per-IP bucket in the query namespace. All
 bindings fail closed outside local development, exceeded limits return `429` with
-the appropriate CORS policy, and each Analytics Engine SQL call aborts after 10
+the appropriate CORS policy, and each Analytics Engine SQL call aborts after 5
 seconds. Rejected collect requests emit a `rate_limit_tripped` log at most once
 per scope per minute so an attacker cannot amplify the log budget.
 
@@ -388,16 +426,22 @@ Cache-Control: public, max-age=3600, stale-while-revalidate=86400
 ## File Map
 
 ```text
+migrations/               D1 schema of the daily rollups
 src/
-├── index.ts              Main worker router and collect handler
+├── index.ts              Main worker router, collect and cron handlers
 ├── env.ts                Typed Cloudflare env bindings
 ├── lib/
 │   ├── auth.ts           Admin auth, scoped tokens, ingest auth
 │   ├── bot-filter.ts     Free-tier bot detection
 │   ├── cors.ts           Public/private CORS helpers
+│   ├── day.ts            The Riyadh day
+│   ├── day-breakdowns.ts Stored lists of a day: shape, size cap and parser
 │   ├── fingerprint.ts    Daily visitor hash generation
 │   ├── ingest.ts         Analytics Engine write path
 │   ├── query.ts          Analytics Engine SQL query functions
+│   ├── rollup.ts         The cron run: which days to close, and the late signal
+│   ├── rollup-read.ts    A day's statements and their split at the row limit
+│   ├── rollup-store.ts   D1 writes and retention
 │   ├── schema.ts         Blob/double slot mapping and response types
 │   ├── tenant.ts         Tenant resolution and domain cache
 │   ├── ua-parser.ts      Device and referrer parsing
@@ -414,7 +458,7 @@ src/
 
 ### 90-day retention
 
-Analytics Engine retains data for 90 days, so historical queries beyond that window are not available even if callers request longer periods.
+Analytics Engine retains data for 90 days, so no query reaches beyond that window even if callers request longer periods. The daily rollups keep 25 months, but no route reads them yet.
 
 ### Sampling impact on unique daily visitors
 
@@ -439,6 +483,10 @@ bun run test
 # Deploy
 bun run deploy:production
 bun run deploy:sandbox
+
+# Apply the rollup migrations (before the deploy that needs them)
+bun run db:migrate:production
+bun run db:migrate:sandbox
 
 # Tail logs
 bun run tail
