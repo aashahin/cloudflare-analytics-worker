@@ -26,6 +26,13 @@ CREATE TABLE closed_days (
   closed_at INTEGER NOT NULL
 );
 
+-- Tries at closing a day, each written before the day is read: a run killed by its limits leaves no other trace.
+CREATE TABLE close_attempts (
+  day          TEXT    NOT NULL PRIMARY KEY CHECK (day GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
+  attempts     INTEGER NOT NULL CHECK (attempts > 0),
+  attempted_at INTEGER NOT NULL
+);
+
 -- Raw rows outlive a deleted academy by 90 days, so a close must never write it back.
 CREATE TABLE erased_tenants (
   tenant_id TEXT    NOT NULL PRIMARY KEY CHECK (length(tenant_id) BETWEEN 1 AND 64),

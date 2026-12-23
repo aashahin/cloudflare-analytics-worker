@@ -10,7 +10,7 @@ import { addDays, DAY_MS, dayOf, dayStart, monthsBefore } from "@/lib/day.ts";
 import { writeReadFailureSignal, writeRollupLateSignal, type RollupLateSubject } from "@/lib/ops-signal.ts";
 import { AnalyticsEngineQueryError, signalPermanentFailure } from "@/lib/query-failures.ts";
 import { readDay, TICK_STATEMENT_LIMIT, type DayRead, type Row, type Spent } from "@/lib/rollup-read.ts";
-import { closedDaysSince, removeExpired, storeDay, type DayRow } from "@/lib/rollup-store.ts";
+import { recordAttempt, removeExpired, rollupState, storeDay, type DayRow } from "@/lib/rollup-store.ts";
 import { SAFE_TENANT_ID } from "@/lib/utils.ts";
 
 /** How long after its end a day is closed, so that late rows have arrived. */
@@ -22,6 +22,8 @@ const RAW_DAYS = 90;
 const CLOSES_PER_TICK = 3;
 /** Days a tick may try, so that a day that always fails does not keep the others from closing. */
 const ATTEMPTS_PER_TICK = 6;
+/** A day tried this often and still open is failing, not passing. */
+const STUCK_ATTEMPTS = 6;
 /** Once a tick has read this many rows, its next day waits for the next tick (`limits.cpu_ms`). */
 const TICK_ROWS = 30_000;
 const KEEP_MONTHS = 25;
@@ -171,19 +173,31 @@ function reportLate(env: Env, subject: RollupLateSubject): void {
 }
 
 /**
- * Closes as many of `due`, in order, as the tick's bounds allow. `broken` is a
- * failure other than a refused query: D1, the configuration, or a day too large
- * to read.
+ * Closes as many of `due`, in order, as the tick's bounds allow. A try is written
+ * to D1, and counted in `tried`, before the day is read, so that a run killed by
+ * the platform still leaves it. `broken` is a failure other than a refused query:
+ * D1, the configuration, or a day too large to read.
  */
-async function closeDays(env: Env, db: D1Database, due: readonly string[]): Promise<{ closed: string[]; broken: boolean }> {
+async function closeDays(
+  env: Env,
+  db: D1Database,
+  due: readonly string[],
+  tried: Map<string, number>,
+): Promise<{ closed: string[]; broken: boolean }> {
   const spent: Spent = { statements: 0, rows: 0 };
   const closed: string[] = [];
+  let closedRows = 0;
   let broken = false;
   for (const day of due.slice(0, ATTEMPTS_PER_TICK)) {
-    if (closed.length === CLOSES_PER_TICK || spent.rows >= TICK_ROWS || spent.statements >= TICK_STATEMENT_LIMIT) break;
+    if (closed.length === CLOSES_PER_TICK || closedRows >= TICK_ROWS) break;
+    if (spent.statements >= TICK_STATEMENT_LIMIT) break;
+    const rowsBefore = spent.rows;
     try {
+      await recordAttempt(db, day, Date.now());
+      tried.set(day, (tried.get(day) ?? 0) + 1);
       await closeDay(env, db, day, spent);
       closed.push(day);
+      closedRows += spent.rows - rowsBefore;
     } catch (error) {
       logFailure("analytics_rollup_day_failed", error, day);
       if (!(error instanceof AnalyticsEngineQueryError)) {
@@ -200,33 +214,54 @@ async function closeDays(env: Env, db: D1Database, due: readonly string[]): Prom
   return { closed, broken };
 }
 
-/** What to report after a tick, if anything: history about to be lost comes before a late yesterday. */
-function lateSubject(stillOpen: readonly string[], now: number, broken: boolean): RollupLateSubject | undefined {
-  if (stillOpen.some((day) => dayStart(day) + RAW_DAYS * DAY_MS - now < EXPIRING_WITHIN_MS)) return "expiring";
+/**
+ * What the open days that have been tried say, if anything: history about to be
+ * lost comes before a late yesterday or a day that keeps failing. A day no run
+ * has reached yet says nothing, as in the first backfill.
+ */
+function lateSubject(
+  open: readonly string[],
+  tried: ReadonlyMap<string, number>,
+  now: number,
+): RollupLateSubject | undefined {
+  const failed = open.filter((day) => tried.has(day));
+  if (failed.some((day) => dayStart(day) + RAW_DAYS * DAY_MS - now < EXPIRING_WITHIN_MS)) return "expiring";
   const today = dayOf(now);
-  const late = stillOpen.includes(addDays(today, -1)) && now - dayStart(today) >= LATE_AFTER_MS;
-  return late || broken ? "yesterday" : undefined;
+  const late = failed.includes(addDays(today, -1)) && now - dayStart(today) >= LATE_AFTER_MS;
+  return late || failed.some((day) => tried.get(day)! >= STUCK_ATTEMPTS) ? "yesterday" : undefined;
 }
 
-/** One cron run: close what is due, then say what is late. */
+/** One cron run: say what is late, close what is due, then say what has become late. */
 export async function runRollupTick(env: Env, now: number = Date.now()): Promise<void> {
   const db = env.ROLLUPS_DB;
   const days = candidateDays(now);
-  let alreadyClosed: Set<string>;
+  let state: { closed: Set<string>; tried: Map<string, number> };
   try {
     if (db === undefined) throw new Error("The ROLLUPS_DB binding is not configured");
-    alreadyClosed = await closedDaysSince(db, days[0]!);
+    state = await rollupState(db, days[0]!);
   } catch (error) {
     logFailure("analytics_rollup_unavailable", error);
     reportLate(env, "yesterday");
     throw error;
   }
 
+  const { tried } = state;
   const yesterday = addDays(dayOf(now), -1);
-  const open = days.filter((day) => !alreadyClosed.has(day));
-  // Yesterday first, then the oldest open days: they expire first.
-  const due = [...open.filter((day) => day === yesterday), ...open.filter((day) => day !== yesterday)];
-  const { closed, broken } = await closeDays(env, db, due);
+  const open = days.filter((day) => !state.closed.has(day));
+  // A day that has failed goes behind the others, the less often the sooner; then yesterday, then the oldest open
+  // days: they expire first.
+  const due = [...open].sort(
+    (a, b) =>
+      (tried.get(a) ?? 0) - (tried.get(b) ?? 0) ||
+      Number(b === yesterday) - Number(a === yesterday) ||
+      (a < b ? -1 : 1),
+  );
+
+  // Said before any day is read, from what earlier runs left: a run killed by its limits says nothing afterwards.
+  const known = lateSubject(open, tried, now);
+  if (known !== undefined) reportLate(env, known);
+
+  const { closed, broken } = await closeDays(env, db, due, tried);
 
   let retentionFailed = false;
   if (closed.includes(yesterday)) {
@@ -238,7 +273,9 @@ export async function runRollupTick(env: Env, now: number = Date.now()): Promise
     }
   }
 
+  // One row a run.
+  if (known !== undefined) return;
   const stillOpen = open.filter((day) => !closed.includes(day));
-  const subject = lateSubject(stillOpen, now, broken || retentionFailed);
+  const subject = lateSubject(stillOpen, tried, now) ?? (broken || retentionFailed ? "yesterday" : undefined);
   if (subject !== undefined) reportLate(env, subject);
 }

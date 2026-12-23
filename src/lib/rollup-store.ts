@@ -51,9 +51,29 @@ function upsert(rows: number): string {
   `;
 }
 
-export async function closedDaysSince(db: D1Database, day: string): Promise<Set<string>> {
-  const { results } = await db.prepare("SELECT day FROM closed_days WHERE day >= ?1").bind(day).all<{ day: string }>();
-  return new Set(results.map((row) => row.day));
+/** From `day` on: the closed days, and how often each day has been tried. */
+export async function rollupState(
+  db: D1Database,
+  day: string,
+): Promise<{ closed: Set<string>; tried: Map<string, number> }> {
+  const closed = await db.prepare("SELECT day FROM closed_days WHERE day >= ?1").bind(day).all<{ day: string }>();
+  const tried = await db
+    .prepare("SELECT day, attempts FROM close_attempts WHERE day >= ?1")
+    .bind(day)
+    .all<{ day: string; attempts: number }>();
+  return {
+    closed: new Set(closed.results.map((row) => row.day)),
+    tried: new Map(tried.results.map((row) => [row.day, row.attempts])),
+  };
+}
+
+export async function recordAttempt(db: D1Database, day: string, at: number): Promise<void> {
+  await db
+    .prepare(
+      "INSERT INTO close_attempts (day, attempts, attempted_at) VALUES (?1, 1, ?2) ON CONFLICT (day) DO UPDATE SET attempts = attempts + 1, attempted_at = excluded.attempted_at",
+    )
+    .bind(day, at)
+    .run();
 }
 
 /** Stores a day's rows, and only then records the day as closed. */
@@ -84,6 +104,7 @@ export async function removeExpired(db: D1Database, firstKeptDay: string, marksS
   await db.batch([
     db.prepare("DELETE FROM day_rollups WHERE day < ?1").bind(firstKeptDay),
     db.prepare("DELETE FROM closed_days WHERE day < ?1").bind(firstKeptDay),
+    db.prepare("DELETE FROM close_attempts WHERE day < ?1").bind(firstKeptDay),
     db.prepare("DELETE FROM erased_tenants WHERE erased_at < ?1").bind(marksSince),
   ]);
 }

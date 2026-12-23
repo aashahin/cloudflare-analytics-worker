@@ -855,11 +855,11 @@ describe("the late signal", () => {
     expect(lateRows(fixture)).toEqual([late("yesterday")]);
   });
 
-  it("says expiring, in one row, when an open day has less than two days of raw rows left", async () => {
+  it("says expiring, in one row, when a day that failed has less than two days of raw rows left", async () => {
     const fixture = setup();
     const at = Date.parse("2026-12-23T12:00:00Z");
     onlyOpen(fixture, [candidateDays(at)[0]!, YESTERDAY], at);
-    fixture.sql.answer = refusing(true);
+    fixture.sql.answer = refusing(false);
 
     await runRollupTick(fixture.env, at);
 
@@ -906,4 +906,140 @@ describe("the late signal", () => {
     expect(closedDays(fixture)).toEqual([YESTERDAY]);
     expect(lateRows(fixture)).toEqual([late("yesterday")]);
   });
+});
+
+describe("a day that cannot be closed", () => {
+  const lateRows = ({ points }: Fixture) =>
+    points.filter((point) => point.blobs![1] === "analytics-rollup-late").map((point) => point.blobs![2]);
+  const attempts = ({ d1 }: Fixture) =>
+    d1.rows<{ day: string; attempts: number }>("SELECT day, attempts FROM close_attempts ORDER BY day");
+  /** Noon UTC: yesterday ended fifteen hours ago. */
+  const NOON = Date.parse("2026-12-23T12:00:00Z");
+
+  /** Runs one tick on fake time, stepping it until the hang guard of a silent statement has ended it. */
+  async function runHanging(fixture: Fixture, now: number): Promise<void> {
+    let done = false;
+    const tick = runRollupTick(fixture.env, now).then(() => {
+      done = true;
+    });
+    for (let waited = 0; waited < 20_000 && !done; waited += 500) {
+      await hashCacheKey("turn");
+      jest.advanceTimersByTime(500);
+    }
+    await tick;
+  }
+
+  it("is marked in D1 before it is read", async () => {
+    const fixture = setup();
+    onlyOpen(fixture, [YESTERDAY]);
+    const marked: unknown[] = [];
+    fixture.sql.answer = (statement) => {
+      if (marked.length === 0) marked.push(attempts(fixture));
+      return fixture.data.answer(statement);
+    };
+
+    await runRollupTick(fixture.env);
+
+    expect(marked).toEqual([[{ day: YESTERDAY, attempts: 1 }]]);
+  });
+
+  it("does not take the other days' turn after reading many rows", async () => {
+    const fixture = setup();
+    const older = candidateDays(NOON)[40]!;
+    onlyOpen(fixture, [older, YESTERDAY], NOON);
+    fixture.data.add(events("a", 9_000, (index) => ({ path: `/${index}` })));
+    fixture.data.add(Array.from({ length: 36_000 }, (_, index) => ({ tenant: `c${index % 9_000}`, at: IN_DAY })));
+    fixture.sql.answer = (statement) => {
+      if (dayRead(statement) === YESTERDAY && statement.includes("blob12")) throw sqlFailure(false);
+      return fixture.data.answer(statement);
+    };
+
+    await runRollupTick(fixture.env, NOON);
+
+    expect(closedDays(fixture)).toEqual([older]);
+  }, 30_000);
+
+  it("goes behind the other open days when its statement hangs", async () => {
+    jest.useFakeTimers({ now: NOON });
+    try {
+      const fixture = setup();
+      const days = candidateDays(NOON);
+      fixture.sql.answer = (statement) =>
+        dayRead(statement) === YESTERDAY ? new Promise<never>(() => undefined) : fixture.data.answer(statement);
+
+      await runHanging(fixture, NOON);
+      expect(closedDays(fixture)).toEqual([]);
+
+      await runHanging(fixture, NOON);
+      expect(closedDays(fixture)).toEqual(days.slice(0, 3));
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("does not keep the rest waiting when six days always fail", async () => {
+    const fixture = setup();
+    const days = candidateDays(NOON);
+    const bad = new Set(days.slice(0, 6));
+    fixture.sql.answer = (statement) => {
+      if (bad.has(dayRead(statement))) throw sqlFailure(false);
+      return fixture.data.answer(statement);
+    };
+
+    for (let tick = 0; tick < 3; tick += 1) await runRollupTick(fixture.env, NOON);
+
+    expect(closedDays(fixture)).toContain(days[6]!);
+    expect(closedDays(fixture).length).toBeGreaterThanOrEqual(4);
+  });
+
+  it("leaves its mark when the run never returns, and the next run passes it by and reports it", async () => {
+    jest.useFakeTimers({ now: NOON });
+    try {
+      const fixture = setup();
+      const older = candidateDays(NOON)[40]!;
+      onlyOpen(fixture, [older, YESTERDAY], NOON);
+      fixture.sql.answer = (statement) =>
+        dayRead(statement) === YESTERDAY ? new Promise<never>(() => undefined) : fixture.data.answer(statement);
+
+      // Killed by the platform: nothing after the read of yesterday ever runs.
+      void runRollupTick(fixture.env, NOON);
+      for (let turn = 0; turn < 10; turn += 1) await hashCacheKey(`turn ${turn}`);
+      expect(attempts(fixture)).toEqual([{ day: YESTERDAY, attempts: 1 }]);
+      expect(lateRows(fixture)).toEqual([]);
+
+      // The next run says so before it reads anything, then closes the other day first.
+      void runRollupTick(fixture.env, NOON);
+      for (let turn = 0; turn < 10; turn += 1) await hashCacheKey(`turn ${turn}`);
+      expect(lateRows(fixture)).toEqual(["yesterday"]);
+      expect(closedDays(fixture)).toEqual([older]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("is reported once six runs have tried it, however old it is", async () => {
+    const fixture = setup();
+    const old = candidateDays(NOW)[40]!;
+    onlyOpen(fixture, [old]);
+    fixture.sql.answer = refusing(true);
+
+    for (let tick = 0; tick < 5; tick += 1) await runRollupTick(fixture.env);
+    expect(lateRows(fixture)).toEqual([]);
+
+    await runRollupTick(fixture.env);
+    expect(lateRows(fixture)).toEqual(["yesterday"]);
+    await runRollupTick(fixture.env);
+    expect(lateRows(fixture)).toEqual(["yesterday", "yesterday"]);
+  });
+
+  it("is not called expiring while the backfill has not reached it yet", async () => {
+    const fixture = setup();
+    fixture.data.add(events("a", 9_000, (index) => ({ path: `/${index}` })));
+    fixture.data.add(Array.from({ length: 36_000 }, (_, index) => ({ tenant: `c${index % 9_000}`, at: IN_DAY })));
+
+    await runRollupTick(fixture.env, NOON);
+
+    expect(closedDays(fixture)).toEqual([YESTERDAY]);
+    expect(lateRows(fixture)).toEqual([]);
+  }, 30_000);
 });
