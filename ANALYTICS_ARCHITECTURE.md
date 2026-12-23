@@ -319,21 +319,26 @@ killed goes behind the other open days.
 devices, custom events), one after the other through `ANALYTICS_SQL`, without the dashboard caches. `visitors` is counted
 over pageview and beacon rows, as in the dashboard's overview.
 
-Collect is public, so one academy's list can be made endlessly long. An answer of 10,000 rows may be cut, so it is
-followed by one statement that gives each academy's share of that list: its events, and the distinct values of each
-column, whose product (capped at the events) is the most rows it can have. An academy that may have more than 2,000 rows
-is read alone for its top 500, at most 60 such reads a day, shortest first; a further one's list is only counted in
-`other` (`analytics_rollup_lists_dropped`), its figures and every other academy stay whole. The rest are read in academy
-id ranges of at most 9,000 rows. Rows are handed on as they arrive: paths are cut at once, and a list is trimmed to what
-is stored.
+Collect is public, so academies' lists can be made endlessly long. Paths are cut to 520 characters in the statement. An
+answer of 10,000 rows may be cut, so it is followed by one statement that measures each academy's share of that list:
+its events, and the distinct values and the text of each column. A share is at most the product of those values, capped
+at the events. Shares past 2,000 rows, then the heaviest of the rest until the others fit what the day has left, are not
+read in ranges. The lightest of them are read alone for their top 500 rows, at most 60 a day; the others are not read.
+The rest are read in academy id ranges of at most 9,000 rows. Rows are handed on as they arrive: a list is trimmed to
+what is stored.
 
-**Bounds.** A day may use 150 statements, 400,000 rows and 100 million characters of text, and a run 200 statements. A
-day past its bound fails like any other and leaves the run's other days the rest.
+A list that was not read whole is named in the academy's `partial`, and its `other` counts every row not held. The
+number of lists not read at all is logged (`analytics_rollup_lists_dropped`).
 
-**CPU.** Production allows 500 ms an invocation. Measured with a fake binding on a development machine, 2,000 academies:
-about 90 ms for a day of six statements of about 10,000 rows each, 120 ms when every list reaches the limit, and 450 ms
-for 344,000 rows (100 pages and 50 places each), which is at the edge of the limit: a fleet of that size needs a higher
-`limits.cpu_ms` or a day closed over several runs.
+**Bounds.** A day may use 150 statements, 300,000 rows and 60 million characters of text (one answer may pass the last
+two). Lists give way to them; only totals that do not fit, or a refused statement, keep a day open. A run uses at most
+200 statements and starts a day only when it can give it all of its bounds.
+
+**CPU.** Production allows 500 ms an invocation. Measured with a fake binding on a development machine: about 90 ms for
+2,000 academies at six statements of about 10,000 rows each, and up to 460 ms for days at the bounds (2,000 academies
+with 100 pages and 50 places each, or 250 academies with very long lists). That is close to the limit. Such a day passes
+the row bound, so some of its lists are `partial`; before the fleet grows that large, raise `limits.cpu_ms` and the
+bounds together.
 
 A refused statement leaves the day open and writes nothing of it; it is reported through `analytics-read-failed`. A
 temporary refusal or a hung statement also ends the run, because the account's query limit is shared with production.
@@ -355,8 +360,8 @@ overlapping run ends in the same rows. After yesterday closes, days older than 2
 **Late.** A run writes at most one `analytics-rollup-late` row to `TENANT_ANALYTICS`, before it reads anything when
 earlier runs already left a reason: `expiring` when a day that has been tried has less than two days of raw rows left,
 otherwise `yesterday` when yesterday was tried and is still open six hours after its end, or any day has been tried six
-times. A run also says `yesterday` when it failed at something other than a refused query (D1, the configuration, a day
-past its bounds). A day no run has reached yet, as in the first backfill, says nothing.
+times. A run also says `yesterday` when it failed at something other than a refused query (D1, the configuration, totals
+past the day's bounds). A day no run has reached yet, as in the first backfill, says nothing.
 
 ---
 
