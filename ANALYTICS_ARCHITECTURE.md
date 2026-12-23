@@ -307,23 +307,42 @@ so a closed day holds one hash per visitor. Rows written before the hash moved f
 more visitors.
 
 **Which days.** A day can be closed from 30 minutes after its end. Due are the days not in `closed_days` that began at
-most 89 days ago: a partly expired day is never stored. A run closes at most 3, yesterday first and then the oldest open
-ones, and tries at most 6, so the backfill of 89 days takes about five hours and a missed day heals by itself. There is
-no operator command or route for it. A run also stops taking days once those it closed have read 30,000 rows.
+most 89 days ago: a partly expired day is never stored. A run closes at most 3 and tries at most 6, so the backfill of
+89 days takes about five hours and a missed day heals by itself. There is no operator command or route for it. A run
+also stops taking days once those it closed have read 30,000 rows.
+
+**Order.** Each try is written to `close_attempts` before the day is read, so a run the platform kills still leaves it.
+Days with fewer tries go first, then yesterday, then the oldest (they expire first): a day that fails or gets the run
+killed goes behind the other open days.
 
 **Reads** (`src/lib/rollup-read.ts`). Six grouped statements per day over every academy (totals, pages, referrers, geo,
-devices, custom events), one after the other through `ANALYTICS_SQL`, without the dashboard caches. An answer of 10,000
-rows may be cut: the totals are paged by `index1`, a list is split by academy id range, and one academy that still fills
-an answer keeps its largest rows. A day may cost 64 statements. `visitors` is counted over pageview and beacon rows, as
-in the dashboard's overview.
+devices, custom events), one after the other through `ANALYTICS_SQL`, without the dashboard caches. `visitors` is counted
+over pageview and beacon rows, as in the dashboard's overview.
+
+Collect is public, so one academy's list can be made endlessly long. An answer of 10,000 rows may be cut, so it is
+followed by one statement that gives each academy's share of that list: its events, and the distinct values of each
+column, whose product (capped at the events) is the most rows it can have. An academy that may have more than 2,000 rows
+is read alone for its top 500, at most 60 such reads a day, shortest first; a further one's list is only counted in
+`other` (`analytics_rollup_lists_dropped`), its figures and every other academy stay whole. The rest are read in academy
+id ranges of at most 9,000 rows. Rows are handed on as they arrive: paths are cut at once, and a list is trimmed to what
+is stored.
+
+**Bounds.** A day may use 150 statements, 400,000 rows and 100 million characters of text, and a run 200 statements. A
+day past its bound fails like any other and leaves the run's other days the rest.
+
+**CPU.** Production allows 500 ms an invocation. Measured with a fake binding on a development machine, 2,000 academies:
+about 90 ms for a day of six statements of about 10,000 rows each, 120 ms when every list reaches the limit, and 450 ms
+for 344,000 rows (100 pages and 50 places each), which is at the edge of the limit: a fleet of that size needs a higher
+`limits.cpu_ms` or a day closed over several runs.
 
 A refused statement leaves the day open and writes nothing of it; it is reported through `analytics-read-failed`. A
 temporary refusal or a hung statement also ends the run, because the account's query limit is shared with production.
 
 **Tables** (`migrations/`). `day_rollups` holds one row per academy and day; an academy without one had no visits on a
 day listed in `closed_days`. `breakdowns` is versioned JSON of at most 32 KiB (`src/lib/day-breakdowns.ts`): the top 100
-pages, 50 referrers, 50 places and 50 events, and every device type; the rest is added up in `other`. `erased_tenants`
-lists deleted academies, which the write statement itself leaves out. No visitor hash is stored.
+pages, 50 referrers, 50 places and 50 events, and every device type; the rest is added up in `other`. `close_attempts`
+counts the tries of each day. `erased_tenants` lists deleted academies, which the write statement itself leaves out. No
+visitor hash is stored.
 
 **Erasure.** `DELETE /api/admin/rollups?tenant_id=...` (the current admin token) marks the academy in `erased_tenants`
 and deletes its days in one batch, then answers `200` with `deletedRows`. Asking again deletes nothing and renews the
@@ -333,9 +352,11 @@ mark. The platform's academy deletion waits for that `200`, so a missing binding
 overlapping run ends in the same rows. After yesterday closes, days older than 25 months and erasure marks older than
 120 days are deleted.
 
-**Late.** A run writes one `analytics-rollup-late` row to `TENANT_ANALYTICS`: `expiring` when an open day has less than
-two days of raw rows left, otherwise `yesterday` when yesterday is still open six hours after its end, or when the run
-failed at something other than a refused query (D1, the configuration, a day too large to read).
+**Late.** A run writes at most one `analytics-rollup-late` row to `TENANT_ANALYTICS`, before it reads anything when
+earlier runs already left a reason: `expiring` when a day that has been tried has less than two days of raw rows left,
+otherwise `yesterday` when yesterday was tried and is still open six hours after its end, or any day has been tried six
+times. A run also says `yesterday` when it failed at something other than a refused query (D1, the configuration, a day
+past its bounds). A day no run has reached yet, as in the first backfill, says nothing.
 
 ---
 
