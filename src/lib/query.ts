@@ -114,10 +114,10 @@ const REALTIME_LAST_GOOD_SECONDS = 5 * 60;
 /** Rows the fleet's "online now" count may return; an answer this long may have been cut off. */
 const ONLINE_FLEET_LIMIT = 10_000;
 /**
- * Hard ceiling per query: keeps a stalled query from chaining waits. It stays clearly under the 10 s the platform
- * gives this Worker (`ANALYTICS_TIMEOUT_MS`), so a hung source is still remembered and answered as a refusal.
+ * Hard ceiling per query. The platform gives this Worker 10 s (`ANALYTICS_TIMEOUT_MS`), and half of it leaves room for
+ * the longest wait a viewer can meet: behind a leader whose request was canceled, and then a query of its own.
  */
-const SQL_TIMEOUT_MS = 7_000;
+const SQL_TIMEOUT_MS = 5_000;
 
 /** A statement's answer and the moment (epoch ms) it was read. */
 interface CachedAnswer {

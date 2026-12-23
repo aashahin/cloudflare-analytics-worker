@@ -545,10 +545,10 @@ describe("query single-flight", () => {
     sql.answer = () => (sql.sql.length === 1 ? new Promise<never>(() => undefined) : rows());
     const env = createMockEnv([], { sql });
     const originalSetTimeout = globalThis.setTimeout;
-    // A canceled request loses its timers too: the leader's 7 s hang guard never fires.
+    // A canceled request loses its timers too: the leader's 5 s hang guard never fires.
     let leaderGuard = true;
     globalThis.setTimeout = ((handler: () => void, ms?: number) => {
-      if (ms !== 7_000 || !leaderGuard) return originalSetTimeout(handler, ms);
+      if (ms !== 5_000 || !leaderGuard) return originalSetTimeout(handler, ms);
       leaderGuard = false;
       return 0;
     }) as unknown as typeof setTimeout;
@@ -557,10 +557,10 @@ describe("query single-flight", () => {
       void getOverview(env, "tenant_1", 30).catch(() => undefined);
       await Bun.sleep(10);
       expect(sql.sql).toHaveLength(1);
-      // One bounded wait (7.5 s) behind the dead leader, inside the platform's 10 s, never an open-ended one.
+      // One bounded wait (5.5 s) behind the dead leader, which leaves a slow query time inside the platform's 10 s.
       const started = performance.now();
       const stats = await getOverview(env, "tenant_1", 30);
-      expect(performance.now() - started).toBeLessThan(9_000);
+      expect(performance.now() - started).toBeLessThan(6_500);
       expect(stats.totalViews).toBe(7);
       expect(sql.sql).toHaveLength(2);
     } finally {
@@ -1988,9 +1988,9 @@ describe("authenticated API surface", () => {
     const originalConsoleError = console.error;
     const logged: string[] = [];
     const sql = fakeAnalyticsSql(() => new Promise<never>(() => undefined));
-    // Only the 7 s hang guard is shortened.
+    // Only the 5 s hang guard is shortened.
     globalThis.setTimeout = ((handler: () => void, ms?: number) =>
-      originalSetTimeout(handler, ms === 7_000 ? 20 : ms)) as unknown as typeof setTimeout;
+      originalSetTimeout(handler, ms === 5_000 ? 20 : ms)) as unknown as typeof setTimeout;
     console.error = (...args: unknown[]) => {
       logged.push(String(args[0]));
     };
