@@ -320,25 +320,30 @@ devices, custom events), one after the other through `ANALYTICS_SQL`, without th
 over pageview and beacon rows, as in the dashboard's overview.
 
 Collect is public, so academies' lists can be made endlessly long. Paths are cut to 520 characters in the statement. An
-answer of 10,000 rows may be cut, so it is followed by one statement that measures each academy's share of that list:
-its events, and the distinct values and the text of each column. A share is at most the product of those values, capped
-at the events. Shares past 2,000 rows, then the heaviest of the rest until the others fit what the day has left, are not
-read in ranges. The lightest of them are read alone for their top 500 rows, at most 60 a day; the others are not read.
-The rest are read in academy id ranges of at most 9,000 rows. Rows are handed on as they arrive: a list is trimmed to
+answer of 10,000 rows may be cut, but it holds the largest rows of the whole platform. It is followed by one statement
+that counts each academy's views in that list and the distinct values of each column; an academy has at most as many rows
+as the product of those values, and as its views. The list is then read again, by academy:
+
+1. Academies with at most 2,000 rows, several to a statement (up to 9,000 rows), those with the fewest rows first across
+   all lists. Devices go before everything: there are only three to an academy, and their list is never cut.
+2. The longer ones alone, for their top 500 rows, again those with the fewest rows first. At least 60 statements a day
+   are kept for these.
+3. Whoever the day's bounds do not reach keeps the rows the first answer held of them, which are their largest too.
+
+So a flood costs the flooded academies detail, never a quiet one. Rows are handed on as they arrive: a list is trimmed to
 what is stored.
 
 A list that was not read whole is named in the academy's `partial`, and its `other` counts every row not held. The
-number of lists not read at all is logged (`analytics_rollup_lists_dropped`).
+number of lists left at step 3 is logged (`analytics_rollup_lists_shortened`).
 
 **Bounds.** A day may use 150 statements, 300,000 rows and 60 million characters of text (one answer may pass the last
 two). Lists give way to them; only totals that do not fit, or a refused statement, keep a day open. A run uses at most
 200 statements and starts a day only when it can give it all of its bounds.
 
-**CPU.** Production allows 500 ms an invocation. Measured with a fake binding on a development machine: about 90 ms for
-2,000 academies at six statements of about 10,000 rows each, and up to 460 ms for days at the bounds (2,000 academies
-with 100 pages and 50 places each, or 250 academies with very long lists). That is close to the limit. Such a day passes
-the row bound, so some of its lists are `partial`; before the fleet grows that large, raise `limits.cpu_ms` and the
-bounds together.
+**CPU.** Production allows 500 ms an invocation. Measured with a fake binding on a development machine, not on Workers: a
+day of today's size takes a few milliseconds, and days at the bounds up to about 320 ms (2,000 academies with 100 pages
+and 50 places each). Such a day passes the bounds, so some of its lists are `partial`; before the fleet grows that large,
+raise `limits.cpu_ms` and the bounds together.
 
 A refused statement leaves the day open and writes nothing of it; it is reported through `analytics-read-failed`. A
 temporary refusal or a hung statement also ends the run, because the account's query limit is shared with production.

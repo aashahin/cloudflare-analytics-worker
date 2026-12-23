@@ -145,11 +145,11 @@ async function closeDay(env: Env, db: D1Database, day: string, spent: Spent): Pr
   const startedAt = Date.now();
   const statementsBefore = spent.statements;
   const collector = dayCollector();
-  const { leftOut } = await readDay(env, day, spent, collector.sink);
+  const { unread } = await readDay(env, day, spent, collector.sink);
   const rows = collector.rows();
   const skipped = collector.skipped();
   if (skipped > 0) console.warn(JSON.stringify({ event: "analytics_rollup_rows_skipped", day, rows: skipped }));
-  if (leftOut > 0) console.warn(JSON.stringify({ event: "analytics_rollup_lists_dropped", day, lists: leftOut }));
+  if (unread > 0) console.warn(JSON.stringify({ event: "analytics_rollup_lists_shortened", day, lists: unread }));
   await storeDay(db, day, rows, Date.now());
   console.log(
     JSON.stringify({
@@ -182,9 +182,9 @@ function reportLate(env: Env, subject: RollupLateSubject): void {
 }
 
 /**
- * Closes as many of `due`, in order, as the tick's bounds allow. A try is written
- * to D1, and counted in `tried`, before the day is read, so that a run killed by
- * the platform still leaves it. `broken` is a failure other than a refused query:
+ * Closes as many of `due`, in order, as the tick's bounds allow. A try is counted
+ * in `tried`, even if D1 then refuses to store it, and stored before the day is
+ * read, so that a run killed by the platform still leaves it. `broken` is a failure other than a refused query:
  * D1, the configuration, or a day whose totals are too large to read.
  */
 async function closeDays(
@@ -201,8 +201,8 @@ async function closeDays(
     if (closed.length === CLOSES_PER_TICK || closedRows >= TICK_ROWS || !canStartDay(spent)) break;
     const rowsBefore = spent.rows;
     try {
-      await recordAttempt(db, day, Date.now());
       tried.set(day, (tried.get(day) ?? 0) + 1);
+      await recordAttempt(db, day, Date.now());
       await closeDay(env, db, day, spent);
       closed.push(day);
       closedRows += spent.rows - rowsBefore;

@@ -404,36 +404,30 @@ describe("a tick", () => {
 
 /**
  * Answers from a description of a fleet's pages instead of raw rows, for days too large to hold: each academy has
- * `paths` distinct paths of `length` characters, one view each, and no other list. `counted` is the length its share is
- * measured as, when that is not what arrives.
+ * `home` views of "/" and `paths` further distinct paths of `length` characters with one view each, and no other list.
  */
-function pagesFleet(academies: readonly { id: string; paths: number; length?: number; counted?: number }[]) {
+function pagesFleet(academies: readonly { id: string; paths: number; length?: number; home?: number }[]) {
   const sent = { rows: 0, characters: 0 };
   const sorted = [...academies].sort((a, b) => (a.id < b.id ? -1 : 1));
   const answer = (statement: string): AnalyticsRow[] => {
-    const value = (operator: string) => new RegExp(`index1 ${operator} '([^']*)'`).exec(statement)?.[1];
-    const [only, after, upTo, below] = [value("="), value(">"), value("<="), value("<")];
-    const skipped = /NOT IN \(([^)]*)\)/.exec(statement)?.[1] ?? "";
-    const wanted = sorted.filter(
-      ({ id }) =>
-        (only === undefined || id === only) &&
-        (after === undefined || id > after) &&
-        (upTo === undefined || id <= upTo) &&
-        (below === undefined || id < below) &&
-        !skipped.includes(`'${id}'`),
-    );
+    const after = /index1 > '([^']*)'/.exec(statement)?.[1];
+    const named = /index1 IN \(([^)]*)\)/.exec(statement)?.[1]?.split(", ");
+    const ids = named && new Set(named.map((id) => id.slice(1, -1)));
+    const wanted = sorted.filter(({ id }) => (after === undefined || id > after) && (ids === undefined || ids.has(id)));
     const limit = Number(/LIMIT (\d+)/.exec(statement)![1]);
     const rows: AnalyticsRow[] = [];
     if (statement.includes("time_count")) {
-      for (const { id, paths } of wanted.slice(0, limit)) {
-        rows.push({ index1: id, views: paths, visitors: 1, time_sum: 0, time_count: 0 });
+      for (const { id, paths, home = 0 } of wanted.slice(0, limit)) {
+        rows.push({ index1: id, views: paths + home, visitors: 1, time_sum: 0, time_count: 0 });
       }
     } else if (statement.includes("COUNT(DISTINCT blob2)")) {
-      for (const { id, paths, length = 8, counted = length } of wanted.slice(0, limit)) {
-        rows.push({ index1: id, views: paths, keys0: paths, chars0: paths * counted });
+      for (const { id, paths, home = 0 } of wanted.slice(0, limit)) {
+        rows.push({ index1: id, views: paths + home, keys0: paths + Math.min(home, 1) });
       }
     } else if (statement.includes("blob2")) {
       const cut = Number(/substring\(blob2, 1, (\d+)\)/.exec(statement)?.[1] ?? Number.POSITIVE_INFINITY);
+      const homes = wanted.filter(({ home = 0 }) => home > 0).sort((a, b) => b.home! - a.home!);
+      for (const { id, home } of homes.slice(0, limit)) rows.push({ index1: id, path: "/", views: home!, visitors: 1 });
       for (const { id, paths, length = 8 } of wanted) {
         for (let index = 0; index < paths && rows.length < limit; index += 1) {
           const path = `/${index}/`.padEnd(length, "x").slice(0, cut);
@@ -449,7 +443,7 @@ function pagesFleet(academies: readonly { id: string; paths: number; length?: nu
 }
 
 describe("an answer that reaches the row limit", () => {
-  it("is read again by academy id range until every part is whole", async () => {
+  it("is read again academy by academy", async () => {
     const fixture = setup();
     onlyOpen(fixture, [YESTERDAY]);
     for (const tenant of ["a", "b", "c"]) {
@@ -458,9 +452,8 @@ describe("an answer that reaches the row limit", () => {
 
     await runRollupTick(fixture.env);
 
-    // Totals 1; pages: the full answer, the academies' sizes, the three long ones alone and whatever else the day
-    // holds; the four other lists 1 each.
-    expect(fixture.sql.sql).toHaveLength(11);
+    // Totals 1; pages: the full answer, the academies' sizes and the three long ones alone; the four other lists 1 each.
+    expect(fixture.sql.sql).toHaveLength(10);
     for (const tenant of ["a", "b", "c"]) {
       const row = rowOf(fixture, tenant);
       const lists = parseDayBreakdowns(row.breakdowns);
@@ -514,8 +507,8 @@ describe("an answer that reaches the row limit", () => {
 
     await runRollupTick(fixture.env);
 
-    // The full answer, the one long academy's top rows, and whatever else the day holds.
-    expect(fixture.sql.sql.filter((statement) => statement.includes("GROUP BY index1, path"))).toHaveLength(3);
+    // The full answer, and the one long academy's top rows.
+    expect(fixture.sql.sql.filter((statement) => statement.includes("GROUP BY index1, path"))).toHaveLength(2);
     const lists = parseDayBreakdowns(rowOf(fixture, "a").breakdowns);
     expect(lists.pages[0]).toEqual(["/popular", 3, 1]);
     expect(lists.pages).toHaveLength(100);
@@ -538,42 +531,6 @@ describe("an answer that reaches the row limit", () => {
     expect(closedDays(fixture)).toEqual([YESTERDAY]);
   }, 30_000);
 
-  it("stops reading lists at the day's row bound and closes with what it has", async () => {
-    const fixture = setup();
-    const older = candidateDays(NOW)[40]!;
-    onlyOpen(fixture, [older, YESTERDAY]);
-    // However narrow the range, the pages answer comes back full of further academies inside it.
-    // Base 36 at a fixed width, so ids order as their numbers and the space never runs out.
-    const id = (value: bigint) => `t${value.toString(36).padStart(60, "0")}`;
-    const bound = (statement: string, operator: string, otherwise: bigint) => {
-      const match = new RegExp(`index1 ${operator} 't([0-9a-z]+)'`).exec(statement);
-      if (match === null) return otherwise;
-      return [...match[1]!].reduce((value, digit) => value * 36n + BigInt(Number.parseInt(digit, 36)), 0n);
-    };
-    fixture.sql.answer = (statement): AnalyticsRow[] => {
-      if (!statement.includes("GROUP BY index1, path")) return fixture.data.answer(statement);
-      const low = bound(statement, ">", 0n);
-      const high = bound(statement, "<=", bound(statement, "<", 36n ** 59n));
-      const step = (high - low) / 10_001n;
-      return Array.from({ length: 10_000 }, (_, index) => ({
-        index1: id(low + BigInt(index + 1) * step),
-        path: "/",
-        views: 1,
-        visitors: 1,
-      }));
-    };
-
-    await runRollupTick(fixture.env);
-
-    // Each full answer is 10,000 rows, so the bound of 300,000 comes within about 30 statements, and the tick starts no
-    // further day after that many rows.
-    const read = fixture.sql.sql.filter((statement) => dayRead(statement) === YESTERDAY).length;
-    expect(read).toBeGreaterThan(25);
-    expect(read).toBeLessThan(40);
-    expect(fixture.sql.sql.filter((statement) => dayRead(statement) === older)).toEqual([]);
-    expect(closedDays(fixture)).toEqual([YESTERDAY]);
-  }, 30_000);
-
   it("reads alone an academy whose few values combine into many rows", async () => {
     const fixture = setup();
     onlyOpen(fixture, [YESTERDAY]);
@@ -586,17 +543,17 @@ describe("an answer that reaches the row limit", () => {
 
     const day = parseDayBreakdowns(rowOf(fixture, "a").breakdowns);
     expect(day.referrers.length + day.other.referrers).toBe(15_000);
-    // The full answer, the academy alone, and whatever else the day holds.
-    expect(fixture.sql.sql.filter((statement) => statement.includes("GROUP BY index1, blob7"))).toHaveLength(3);
+    // The full answer, and the academy alone.
+    expect(fixture.sql.sql.filter((statement) => statement.includes("GROUP BY index1, blob7"))).toHaveLength(2);
   }, 30_000);
 
-  it("cuts a range again when rows arrive between the count and the read", async () => {
+  it("halves a group of academies when rows arrive between the count and the read", async () => {
     const fixture = setup();
     onlyOpen(fixture, [YESTERDAY]);
     const tenants = ["a", "b", "c", "d", "e", "f"];
     const paths = (tenant: string, from: number, count: number) =>
       events(tenant, count, (index) => ({ path: `/${from + index}` }));
-    // 10,800 rows: counted as two ranges, the first of which then grows past the limit.
+    // 10,800 rows: counted as two groups, the first of which then grows past the limit.
     fixture.data.add(tenants.flatMap((tenant) => paths(tenant, 0, 1_800)));
     let grown = false;
     fixture.sql.answer = (statement) => {
@@ -731,34 +688,12 @@ describe("a day some academies are flooding", () => {
     expect(days.every((day) => day.views === 100)).toBe(true);
     expect(days.every((day) => held(day.pages, 1) + day.other.pages === 100)).toBe(true);
     expect(days.every((day) => held(day.geo, 2) + day.other.geo === 100)).toBe(true);
-    // 344,000 rows against 300,000: most academies are listed whole, and each list left short says so.
+    // Some 350,000 rows against 300,000: most academies are listed whole, and each list left short says so.
     expect(days.filter((day) => day.pages.length === 100 && day.geo.length === 50).length).toBeGreaterThan(1_400);
     expect(days.every((day) => day.pages.length === 100 || day.partial?.includes("pages"))).toBe(true);
     expect(days.every((day) => day.geo.length === 50 || day.partial?.includes("geo"))).toBe(true);
   }, 120_000);
 
-  it("reads alone only so many academies a day, and keeps the rest's totals in other", async () => {
-    const fixture = setup();
-    onlyOpen(fixture, [YESTERDAY]);
-    const tenants = Array.from({ length: 61 }, (_, index) => academy(index));
-    for (const tenant of tenants) {
-      fixture.data.add(events(tenant, 2_001, (index) => ({ type: "event", name: `e${index}` })));
-    }
-    fixture.data.add(quiet("quiet"));
-
-    await runRollupTick(fixture.env);
-
-    expect(closedDays(fixture)).toEqual([YESTERDAY]);
-    expectQuiet(fixture, ["quiet"]);
-    const kept = tenants.map((tenant) => lists(fixture, tenant));
-    expect(kept.filter((day) => day.events.length === 50)).toHaveLength(60);
-    expect(kept.filter((day) => day.events.length === 0)).toHaveLength(1);
-    expect(kept.every((day) => held(day.events, 1) + day.other.events === 2_001)).toBe(true);
-    expect(kept.every((day) => day.partial?.join() === "events")).toBe(true);
-    const line = JSON.parse(logged.find((entry) => entry.includes("analytics_rollup_lists_dropped"))!);
-    expect(line).toMatchObject({ day: YESTERDAY, lists: 1 });
-    expect(logged.join("\n")).not.toContain(academy(3));
-  }, 60_000);
 });
 
 describe("the stored breakdowns", () => {
@@ -1091,6 +1026,18 @@ describe("the late signal", () => {
     expect(lateRows(fixture)).toEqual([late("expiring")]);
   });
 
+  it("says expiring when D1 refuses to record any try, so no day is ever read", async () => {
+    const fixture = setup();
+    const at = Date.parse("2026-12-23T12:00:00Z");
+    onlyOpen(fixture, [candidateDays(at)[0]!, YESTERDAY], at);
+    fixture.d1.fail = (statement) => statement.startsWith("INSERT INTO close_attempts");
+
+    await runRollupTick(fixture.env, at);
+
+    expect(fixture.sql.sql).toEqual([]);
+    expect(lateRows(fixture)).toEqual([late("expiring")]);
+  });
+
   it("is silent when the tick closes what was due", async () => {
     const fixture = setup();
 
@@ -1273,23 +1220,24 @@ describe("a day too large to read whole", () => {
   const name = (kind: string, index: number) => `${kind}${String(index).padStart(4, "0")}`;
   const pagesOf = (fixture: Fixture, tenant: string) => parseDayBreakdowns(rowOf(fixture, tenant).breakdowns);
   /** The academies whose totals are not exact, or whose pages do not add up to them. */
-  function inexact(fixture: Fixture, academies: readonly { id: string; paths: number }[]): string[] {
+  function inexact(fixture: Fixture, academies: readonly { id: string; paths: number; home?: number }[]): string[] {
     const rows = new Map(stored(fixture).map((row) => [row.tenant_id, row]));
     return academies
-      .filter(({ id, paths }) => {
+      .filter(({ id, paths, home = 0 }) => {
         const row = rows.get(id);
-        if (row === undefined || row.views !== paths) return true;
+        if (row === undefined || row.views !== paths + home) return true;
         const day = parseDayBreakdowns(row.breakdowns);
-        return day.pages.reduce((total, entry) => total + entry[1], 0) + day.other.pages !== paths;
+        return day.pages.reduce((total, entry) => total + entry[1], 0) + day.other.pages !== paths + home;
       })
       .map(({ id }) => id);
   }
 
-  it("closes within its bounds when many academies sit just under the threshold with the longest paths", async () => {
+  // Neither where its id sorts nor how short the others' paths are on average may cost a normal academy its lists.
+  it.each(["a-normal", "z-normal"])("lists every %s academy whole beside 250 with long lists of the longest paths", async (kind) => {
     const fixture = setup();
     onlyOpen(fixture, [YESTERDAY]);
-    const heavy = Array.from({ length: 250 }, (_, i) => ({ id: name("heavy", i), paths: 1_900, length: 2_048 }));
-    const normal = Array.from({ length: 200 }, (_, i) => ({ id: name("normal", i), paths: 3 }));
+    const heavy = Array.from({ length: 250 }, (_, i) => ({ id: name("heavy", i), paths: 1_900, length: 2_048, home: 10_000 }));
+    const normal = Array.from({ length: 200 }, (_, i) => ({ id: name(kind, i), paths: 3 }));
     const fleet = pagesFleet([...heavy, ...normal]);
     fixture.sql.answer = fleet.answer;
 
@@ -1301,51 +1249,54 @@ describe("a day too large to read whole", () => {
       expect(pagesOf(fixture, id).pages.map((entry) => entry[0])).toEqual(["/0/xxxxx", "/1/xxxxx", "/2/xxxxx"]);
       expect(pagesOf(fixture, id).partial).toBeUndefined();
     }
-    // Some of the heavy ones are still listed, and those left out say so.
-    expect(heavy.filter(({ id }) => pagesOf(fixture, id).pages.length > 0).length).toBeGreaterThan(50);
+    // The heavy ones all keep their largest page, and those not read whole say so.
+    expect(heavy.every(({ id }) => pagesOf(fixture, id).pages[0]?.[1] === 10_000)).toBe(true);
     expect(heavy.filter(({ id }) => pagesOf(fixture, id).partial?.includes("pages")).length).toBeGreaterThan(0);
-    expect(heavy.every(({ id }) => pagesOf(fixture, id).pages.length > 0 || pagesOf(fixture, id).partial)).toBe(true);
+    // (32 KiB hold some sixty paths this long.)
+    expect(heavy.every(({ id }) => pagesOf(fixture, id).pages.length > 50 || pagesOf(fixture, id).partial)).toBe(true);
     // One answer may pass a bound, never more.
     expect(fleet.sent.rows).toBeLessThanOrEqual(310_000);
-    expect(fleet.sent.characters).toBeLessThanOrEqual(65_000_000);
+    expect(fleet.sent.characters).toBeLessThanOrEqual(66_000_000);
     expect(fixture.sql.sql.length).toBeLessThanOrEqual(150);
     expect(signals(fixture)).toEqual([]);
   }, 60_000);
 
-  it("still closes when the answers carry more text than the shares were measured at", async () => {
+  it("leaves the academy with the longest list its largest pages when others use up the day", async () => {
     const fixture = setup();
     onlyOpen(fixture, [YESTERDAY]);
-    const heavy = Array.from({ length: 200 }, (_, i) => ({ id: name("heavy", i), paths: 1_900, length: 2_048, counted: 8 }));
-    const fleet = pagesFleet(heavy);
+    const long = Array.from({ length: 200 }, (_, i) => ({ id: name("long", i), paths: 2_001 }));
+    const biggest = { id: "real-big", paths: 2_500, home: 900 };
+    const fleet = pagesFleet([...long, biggest, { id: "normal", paths: 3 }]);
     fixture.sql.answer = fleet.answer;
 
     await runRollupTick(fixture.env);
 
     expect(closedDays(fixture)).toEqual([YESTERDAY]);
-    expect(inexact(fixture, heavy)).toEqual([]);
-    const unlisted = heavy.filter(({ id }) => pagesOf(fixture, id).pages.length === 0);
-    expect(unlisted.length).toBeGreaterThan(0);
-    expect(unlisted.every(({ id }) => pagesOf(fixture, id).partial?.includes("pages"))).toBe(true);
-    expect(fleet.sent.characters).toBeLessThanOrEqual(70_000_000);
-    expect(signals(fixture)).toEqual([]);
+    expect(inexact(fixture, [...long, biggest, { id: "normal", paths: 3 }])).toEqual([]);
+    expect(pagesOf(fixture, "real-big").pages[0]).toEqual(["/", 900, 1]);
+    expect(pagesOf(fixture, "real-big").partial).toEqual(["pages"]);
+    expect(pagesOf(fixture, "normal").pages).toHaveLength(3);
+    // The day's statements are used up on reading them alone: 150 less the totals, five lists, the sizes and one group.
+    expect(long.filter(({ id }) => pagesOf(fixture, id).pages.length === 100).length).toBeGreaterThanOrEqual(142);
+    const line = JSON.parse(logged.find((entry) => entry.includes("analytics_rollup_lists_shortened"))!);
+    expect(line).toMatchObject({ day: YESTERDAY, lists: 59 });
+    expect(logged.join("\n")).not.toContain("long00");
   }, 60_000);
 
-  it("lists the lightest first when more academies are long than are read alone", async () => {
+  it("reads devices before the longer lists use up the day", async () => {
     const fixture = setup();
     onlyOpen(fixture, [YESTERDAY]);
-    const long = Array.from({ length: 200 }, (_, i) => ({ id: name("long", i), paths: 2_001 + i }));
-    const fleet = pagesFleet([...long, { id: "normal", paths: 3 }]);
-    fixture.sql.answer = fleet.answer;
+    const heavy = Array.from({ length: 200 }, (_, i) => ({ id: name("heavy", i), paths: 1_900, length: 2_048 }));
+    const normal = Array.from({ length: 3_400 }, (_, i) => ({ id: name("normal", i), paths: 1 }));
+    const fleet = pagesFleet([...heavy, ...normal]);
+    const devices = ["Desktop", "Mobile", "Tablet"];
+    fixture.data.add(normal.flatMap(({ id }) => devices.map((device) => ({ tenant: id, at: IN_DAY, device }))));
+    fixture.sql.answer = (statement) => (statement.includes("blob6") ? fixture.data.answer(statement) : fleet.answer(statement));
 
     await runRollupTick(fixture.env);
 
     expect(closedDays(fixture)).toEqual([YESTERDAY]);
-    expect(inexact(fixture, [...long, { id: "normal", paths: 3 }])).toEqual([]);
-    expect(long.map(({ id }) => pagesOf(fixture, id).pages.length > 0)).toEqual(long.map((_, i) => i < 60));
-    expect(long.every(({ id }) => pagesOf(fixture, id).partial?.includes("pages"))).toBe(true);
-    const line = JSON.parse(logged.find((entry) => entry.includes("analytics_rollup_lists_dropped"))!);
-    expect(line).toMatchObject({ day: YESTERDAY, lists: 140 });
-    expect(logged.join("\n")).not.toContain("long00");
+    expect(stored(fixture).filter((row) => row.tenant_id.startsWith("normal") && parseDayBreakdowns(row.breakdowns).devices.length !== 3)).toEqual([]);
   }, 60_000);
 
   it("is left open only when its totals cannot be read", async () => {
